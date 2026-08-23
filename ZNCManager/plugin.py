@@ -1,0 +1,656 @@
+import os
+import re
+import time
+import random
+import string
+import sqlite3
+import smtplib
+import threading
+import calendar
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+
+import supybot.conf as conf
+import supybot.world as world
+import supybot.ircdb as ircdb
+import supybot.ircmsgs as ircmsgs
+import supybot.ircutils as ircutils
+import supybot.schedule as schedule
+import supybot.callbacks as callbacks
+from supybot.commands import wrap, optional, rest, getopts
+
+
+_RE_USERNAME = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,15}$')
+_RE_EMAIL    = re.compile(r'^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$')
+_RE_PORT     = re.compile(r'^\+?\d+$')
+
+
+def _day_start():
+    """Unix timestamp of 00:00:00 UTC today."""
+    t = time.gmtime()
+    return calendar.timegm((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, 0))
+
+
+def _randpw(length=16):
+    chars = string.ascii_letters + string.digits
+    return ''.join(random.SystemRandom().choice(chars) for _ in range(length))
+
+
+class ZNCManager(callbacks.Plugin):
+    """ZNC account management: request, confirm, deny, purge, and auto-cleanup."""
+
+    threaded = True
+
+    def __init__(self, irc):
+        self.__parent = super(ZNCManager, self)
+        self.__parent.__init__(irc)
+        self._db_lock = threading.Lock()
+        self._db = None
+        self._open_db()
+        try:
+            schedule.addPeriodicEvent(
+                self._stale_check_task, 86400, 'ZNCManager_stale', now=False)
+        except AssertionError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Database helpers
+    # ------------------------------------------------------------------
+
+    def _db_path(self):
+        data_dir = conf.supybot.directories.data()
+        return os.path.join(data_dir, 'ZNCManager.db')
+
+    def _open_db(self):
+        path = self._db_path()
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        self._db.isolation_level = None
+        self._db.row_factory = sqlite3.Row
+        c = self._db.cursor()
+        c.executescript("""
+            CREATE TABLE IF NOT EXISTS accounts (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                username       TEXT    UNIQUE NOT NULL COLLATE NOCASE,
+                email          TEXT,
+                network        TEXT    NOT NULL,
+                server         TEXT    NOT NULL,
+                port           TEXT    NOT NULL,
+                requestor_nick TEXT    NOT NULL,
+                requestor_host TEXT    NOT NULL,
+                status         TEXT    NOT NULL DEFAULT 'pending',
+                admin_nick     TEXT,
+                password       TEXT,
+                created_at     REAL    NOT NULL,
+                updated_at     REAL    NOT NULL,
+                last_seen      REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_accounts_username
+                ON accounts(username COLLATE NOCASE);
+            CREATE INDEX IF NOT EXISTS idx_accounts_status
+                ON accounts(status);
+            CREATE TABLE IF NOT EXISTS denied_networks (
+                network TEXT PRIMARY KEY COLLATE NOCASE
+            );
+            CREATE TABLE IF NOT EXISTS host_requests (
+                host          TEXT PRIMARY KEY,
+                request_count INTEGER NOT NULL DEFAULT 1,
+                last_request  REAL    NOT NULL
+            );
+        """)
+        c.close()
+
+    def _db_execute(self, sql, params=()):
+        with self._db_lock:
+            c = self._db.cursor()
+            c.execute(sql, params)
+            result = c.fetchall()
+            c.close()
+            return result
+
+    def _db_one(self, sql, params=()):
+        rows = self._db_execute(sql, params)
+        return rows[0] if rows else None
+
+    def die(self):
+        try:
+            schedule.removeEvent('ZNCManager_stale')
+        except Exception:
+            pass
+        try:
+            self._db.close()
+        except Exception:
+            pass
+        self.__parent.die()
+
+    # ------------------------------------------------------------------
+    # ZNC controlpanel helpers
+    # ------------------------------------------------------------------
+
+    def _cp(self, irc, cmd):
+        prefix = self.registryValue('controlpanelPrefix')
+        target = '{}controlpanel'.format(prefix)
+        irc.sendMsg(ircmsgs.privmsg(target, cmd))
+
+    def _provision_account(self, irc, username, password, network, server, port):
+        self._cp(irc, 'AddUser {} {}'.format(username, password))
+        self._cp(irc, 'Set RealName {} {}'.format(username, username))
+        self._cp(irc, 'Set Ident {} {}'.format(username, username))
+        self._cp(irc, 'Set DenySetRealName {} true'.format(username))
+        self._cp(irc, 'Set DenySetIdent {} true'.format(username))
+        self._cp(irc, 'Set DenyAddNetwork {} true'.format(username))
+        self._cp(irc, 'Set DenyLoadMod {} true'.format(username))
+        self._cp(irc, 'Set DenySetBindHost {} true'.format(username))
+        self._cp(irc, 'Set QuitMsg {} Bye'.format(username))
+
+        bind_hosts = list(self.registryValue('bindHosts'))
+        if bind_hosts:
+            chosen = random.choice(bind_hosts)
+            self._cp(irc, 'Set BindHost {} {}'.format(username, chosen))
+
+        self._cp(irc, 'AddNetwork {} {}'.format(username, network))
+        self._cp(irc, 'AddServer {} {} {} {}'.format(username, network, server, port))
+
+        for mod in self.registryValue('defaultModules'):
+            self._cp(irc, 'LoadModule {} {}'.format(username, mod))
+
+        for mod in self.registryValue('defaultNetModules'):
+            self._cp(irc, 'LoadNetModule {} {} {}'.format(username, network, mod))
+
+    def _delete_znc_user(self, irc, username):
+        self._cp(irc, 'DelUser {}'.format(username))
+
+    # ------------------------------------------------------------------
+    # Permission helpers
+    # ------------------------------------------------------------------
+
+    def _is_admin(self, irc, msg):
+        if ircdb.checkCapability(msg.prefix, 'owner'):
+            return True
+        if ircdb.checkCapability(msg.prefix, 'admin'):
+            return True
+        admin_chan = self.registryValue('adminChannel')
+        if admin_chan:
+            cap = ircdb.makeChannelCapability(admin_chan, 'op')
+            if ircdb.checkCapability(msg.prefix, cap):
+                return True
+        return False
+
+    # ------------------------------------------------------------------
+    # IRC event handlers
+    # ------------------------------------------------------------------
+
+    def doJoin(self, irc, msg):
+        self._update_last_seen(msg.nick)
+
+    def doPrivmsg(self, irc, msg):
+        if ircutils.isChannel(msg.args[0]):
+            self._update_last_seen(msg.nick)
+
+    def _update_last_seen(self, nick):
+        self._db_execute(
+            "UPDATE accounts SET last_seen=?, updated_at=? "
+            "WHERE status='confirmed' AND username=? COLLATE NOCASE",
+            (time.time(), time.time(), nick))
+
+    def doNotice(self, irc, msg):
+        prefix = self.registryValue('controlpanelPrefix')
+        src = msg.nick or ''
+        if src.lower() == '{}controlpanel'.format(prefix).lower():
+            text = msg.args[1] if len(msg.args) > 1 else ''
+            if 'error' in text.lower():
+                self.log.warning('ZNCManager: controlpanel error: %s', text)
+            else:
+                self.log.debug('ZNCManager: controlpanel: %s', text)
+
+    # ------------------------------------------------------------------
+    # Stale user cleanup
+    # ------------------------------------------------------------------
+
+    def _stale_check_task(self):
+        cutoff = time.time() - self.registryValue('inactiveDays') * 86400
+        rows = self._db_execute(
+            "SELECT username FROM accounts "
+            "WHERE status='confirmed' AND last_seen IS NOT NULL AND last_seen < ?",
+            (cutoff,))
+        if not rows:
+            return
+        pruned = []
+        for row in rows:
+            username = row['username']
+            for irc in world.ircs:
+                self._delete_znc_user(irc, username)
+                break
+            self._db_execute(
+                "DELETE FROM accounts WHERE username=? COLLATE NOCASE",
+                (username,))
+            pruned.append(username)
+        if pruned:
+            admin_chan = self.registryValue('adminChannel')
+            msg_text = 'Pruned {} inactive account(s): {}'.format(
+                len(pruned), ', '.join(pruned))
+            self.log.info('ZNCManager: %s', msg_text)
+            if admin_chan:
+                for irc in world.ircs:
+                    irc.queueMsg(ircmsgs.privmsg(admin_chan, msg_text))
+                    break
+
+    # ------------------------------------------------------------------
+    # Email helper
+    # ------------------------------------------------------------------
+
+    def _send_email(self, to_addr, subject, body):
+        host = self.registryValue('smtp.host')
+        if not host:
+            return
+        port     = self.registryValue('smtp.port')
+        user     = self.registryValue('smtp.user')
+        password = self.registryValue('smtp.password')
+        from_addr = self.registryValue('smtp.from') or user
+        try:
+            msg = MIMEMultipart()
+            msg['From']    = from_addr
+            msg['To']      = to_addr
+            msg['Subject'] = subject
+            msg.attach(MIMEText(body, 'plain'))
+            with smtplib.SMTP(host, port, timeout=15) as smtp:
+                smtp.ehlo()
+                smtp.starttls()
+                if user:
+                    smtp.login(user, password)
+                smtp.sendmail(from_addr, [to_addr], msg.as_string())
+        except Exception as e:
+            self.log.warning('ZNCManager: email send failed: %s', e)
+
+    # ------------------------------------------------------------------
+    # User commands
+    # ------------------------------------------------------------------
+
+    def request(self, irc, msg, args, username, email, network, server, port):
+        """<username> <email> <network> <server> <port>
+
+        Request a ZNC account. Port may be prefixed with + for SSL
+        (e.g. +6697). Example: !request Alice alice@example.com libera
+        irc.libera.chat +6697
+        """
+        req_chan = self.registryValue('requestChannel')
+        admin_chan = self.registryValue('adminChannel')
+
+        # Validate inputs
+        if not _RE_USERNAME.match(username):
+            irc.reply(
+                'Invalid username. Must start with a letter, max 16 characters, '
+                'letters/digits/underscores only.',
+                prefixNick=True)
+            return
+        if not _RE_EMAIL.match(email):
+            irc.reply('Invalid email address.', prefixNick=True)
+            return
+        if not _RE_PORT.match(port):
+            irc.reply(
+                'Invalid port. Use digits, optionally prefixed with + for SSL '
+                '(e.g. 6667 or +6697).',
+                prefixNick=True)
+            return
+
+        # Denied network check
+        denied = self._db_one(
+            "SELECT 1 FROM denied_networks WHERE network=? COLLATE NOCASE",
+            (network,))
+        if denied:
+            irc.reply(
+                'Requests for network \'{}\' are not accepted.'.format(network),
+                prefixNick=True)
+            return
+
+        # Per-host limit
+        host = msg.host
+        max_per_host = self.registryValue('maxRequestsPerHost')
+        host_row = self._db_one(
+            "SELECT request_count FROM host_requests WHERE host=?", (host,))
+        if host_row and host_row['request_count'] >= max_per_host:
+            irc.reply(
+                'Your host has already reached the maximum of {} request(s).'
+                .format(max_per_host),
+                prefixNick=True)
+            return
+
+        # Daily limit
+        day_start = _day_start()
+        today_count = self._db_one(
+            "SELECT COUNT(*) as cnt FROM accounts WHERE created_at >= ?",
+            (day_start,))
+        if today_count and today_count['cnt'] >= self.registryValue('maxRequestsPerDay'):
+            irc.reply(
+                'Daily request limit reached. Please try again tomorrow.',
+                prefixNick=True)
+            return
+
+        # Username taken
+        existing = self._db_one(
+            "SELECT status FROM accounts WHERE username=? COLLATE NOCASE",
+            (username,))
+        if existing:
+            irc.reply(
+                'Username \'{}\' is already taken or pending.'.format(username),
+                prefixNick=True)
+            return
+
+        now = time.time()
+        self._db_execute(
+            "INSERT INTO accounts "
+            "(username, email, network, server, port, requestor_nick, requestor_host, "
+            "status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,'pending',?,?)",
+            (username, email, network, server, port, msg.nick, host, now, now))
+
+        if host_row:
+            self._db_execute(
+                "UPDATE host_requests SET request_count=request_count+1, "
+                "last_request=? WHERE host=?", (now, host))
+        else:
+            self._db_execute(
+                "INSERT INTO host_requests (host, request_count, last_request) "
+                "VALUES (?, 1, ?)", (host, now))
+
+        irc.reply(
+            'Success! Your new ZNC with ident ({}) will now be handled by a staff '
+            'member. You will receive a response via email within 12 hours, usually '
+            'sooner. Please check your spam folder as well!'.format(username),
+            prefixNick=True)
+
+        if admin_chan:
+            irc.queueMsg(ircmsgs.privmsg(
+                admin_chan,
+                '[ZNC REQUEST] {} requests account \'{}\' ({}) on {}/{}:{} '
+                '— !confirm {} or !deny {}'.format(
+                    msg.nick, username, email, network, server, port,
+                    username, username)))
+
+    request = wrap(request, ['something', 'something', 'something',
+                              'something', 'something'])
+
+    def status(self, irc, msg, args, username):
+        """<username>
+
+        Show the status of a ZNC account request.
+        """
+        row = self._db_one(
+            "SELECT status, admin_nick, created_at FROM accounts "
+            "WHERE username=? COLLATE NOCASE", (username,))
+        if not row:
+            irc.reply('No request found for \'{}\'.'.format(username))
+            return
+        status = row['status']
+        admin  = row['admin_nick'] or 'unknown'
+        ts     = time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(row['created_at']))
+        if status == 'pending':
+            irc.reply('\'{}\' — pending since {}.'.format(username, ts))
+        elif status == 'confirmed':
+            irc.reply('\'{}\' — confirmed by {} on {}.'.format(username, admin, ts))
+        elif status == 'denied':
+            irc.reply('\'{}\' — denied by {} on {}.'.format(username, admin, ts))
+        else:
+            irc.reply('\'{}\' — status: {}.'.format(username, status))
+
+    status = wrap(status, ['something'])
+
+    def purge(self, irc, msg, args, username):
+        """<username>
+
+        Delete your own ZNC account. Admins may purge any account.
+        """
+        row = self._db_one(
+            "SELECT requestor_nick, status FROM accounts "
+            "WHERE username=? COLLATE NOCASE", (username,))
+        if not row:
+            irc.reply('No account found for \'{}\'.'.format(username))
+            return
+        if row['status'] != 'confirmed':
+            irc.reply(
+                'Account \'{}\' is not confirmed yet. '
+                'Use !deny to cancel a pending request (admins only).'.format(username))
+            return
+        is_owner = ircutils.strEqual(msg.nick, row['requestor_nick'])
+        if not is_owner and not self._is_admin(irc, msg):
+            irc.reply('You can only purge your own account.', prefixNick=True)
+            return
+        self._delete_znc_user(irc, username)
+        self._db_execute(
+            "DELETE FROM accounts WHERE username=? COLLATE NOCASE", (username,))
+        irc.reply('Account \'{}\' has been deleted.'.format(username))
+
+    purge = wrap(purge, ['something'])
+
+    # ------------------------------------------------------------------
+    # Admin commands
+    # ------------------------------------------------------------------
+
+    def confirm(self, irc, msg, args, username):
+        """<username>
+
+        Approve a pending ZNC account request and provision the account.
+        """
+        if not self._is_admin(irc, msg):
+            irc.reply('This command is restricted to admins.', prefixNick=True)
+            return
+        row = self._db_one(
+            "SELECT username, email, network, server, port FROM accounts "
+            "WHERE username=? COLLATE NOCASE AND status='pending'", (username,))
+        if not row:
+            irc.reply(
+                'No pending request found for \'{}\'.'.format(username))
+            return
+
+        password = _randpw(16)
+        self._provision_account(
+            irc, row['username'], password,
+            row['network'], row['server'], row['port'])
+
+        now = time.time()
+        self._db_execute(
+            "UPDATE accounts SET status='confirmed', admin_nick=?, password=?, "
+            "last_seen=?, updated_at=? WHERE username=? COLLATE NOCASE",
+            (msg.nick, password, now, now, username))
+
+        znc_host = self.registryValue('zncHost')
+        znc_port = self.registryValue('zncPort')
+        znc_ssl  = self.registryValue('zncSSLPort')
+        port_info = ''
+        if znc_ssl:
+            port_info = 'SSL: {}:{}'.format(znc_host, znc_ssl)
+        elif znc_port:
+            port_info = '{}:{}'.format(znc_host, znc_port)
+        else:
+            port_info = znc_host
+
+        irc.reply(
+            'Confirmed {}. Login — {} | user: {} | pass: {}'.format(
+                username, port_info, row['username'], password))
+
+        req_chan = self.registryValue('requestChannel')
+        if req_chan:
+            irc.queueMsg(ircmsgs.privmsg(
+                req_chan,
+                '{} has been accepted by @{}. Please check your email for your '
+                'BNC details.'.format(username, msg.nick)))
+
+        email = row['email']
+        if email:
+            body = (
+                'Hello {},\n\n'
+                'Your ZNC account has been approved.\n\n'
+                'Host: {}\n'
+                '{}'
+                'Username: {}\n'
+                'Password: {}\n\n'
+                'Connect your IRC client to ZNC using these details.\n'
+            ).format(
+                username,
+                znc_host,
+                'SSL Port: {}\n'.format(znc_ssl) if znc_ssl else
+                'Port: {}\n'.format(znc_port) if znc_port else '',
+                username,
+                password,
+            )
+            world.SupyThread(
+                target=self._send_email,
+                args=(email, 'Your ZNC account is ready', body)
+            ).start()
+
+    confirm = wrap(confirm, ['something'])
+
+    def deny(self, irc, msg, args, username, reason):
+        """<username> [<reason>]
+
+        Deny a pending ZNC account request.
+        """
+        if not self._is_admin(irc, msg):
+            irc.reply('This command is restricted to admins.', prefixNick=True)
+            return
+        row = self._db_one(
+            "SELECT 1 FROM accounts WHERE username=? COLLATE NOCASE "
+            "AND status='pending'", (username,))
+        if not row:
+            irc.reply('No pending request found for \'{}\'.'.format(username))
+            return
+        now = time.time()
+        self._db_execute(
+            "UPDATE accounts SET status='denied', admin_nick=?, updated_at=? "
+            "WHERE username=? COLLATE NOCASE", (msg.nick, now, username))
+
+        req_chan = self.registryValue('requestChannel')
+        deny_msg = '{} — request denied by @{}{}.'.format(
+            username, msg.nick,
+            ': {}'.format(reason) if reason else '')
+        irc.reply(deny_msg)
+        if req_chan and req_chan != msg.args[0]:
+            irc.queueMsg(ircmsgs.privmsg(req_chan, deny_msg))
+
+    deny = wrap(deny, ['something', optional('text')])
+
+    def deluser(self, irc, msg, args, username):
+        """<username>
+
+        Delete a confirmed ZNC account and remove it from the database.
+        """
+        if not self._is_admin(irc, msg):
+            irc.reply('This command is restricted to admins.', prefixNick=True)
+            return
+        row = self._db_one(
+            "SELECT status FROM accounts WHERE username=? COLLATE NOCASE",
+            (username,))
+        if not row:
+            irc.reply('No account found for \'{}\'.'.format(username))
+            return
+        self._delete_znc_user(irc, username)
+        self._db_execute(
+            "DELETE FROM accounts WHERE username=? COLLATE NOCASE", (username,))
+        irc.reply('Account \'{}\' deleted.'.format(username))
+
+    deluser = wrap(deluser, ['something'])
+
+    def pending(self, irc, msg, args):
+        """(no arguments)
+
+        List all pending ZNC account requests.
+        """
+        if not self._is_admin(irc, msg):
+            irc.reply('This command is restricted to admins.', prefixNick=True)
+            return
+        rows = self._db_execute(
+            "SELECT username, requestor_nick, network, email, created_at "
+            "FROM accounts WHERE status='pending' ORDER BY created_at")
+        if not rows:
+            irc.reply('No pending requests.')
+            return
+        parts = []
+        for r in rows:
+            ts = time.strftime('%m-%d %H:%M', time.gmtime(r['created_at']))
+            parts.append('{} ({}, {}, {}) @ {}'.format(
+                r['username'], r['requestor_nick'], r['email'], r['network'], ts))
+        irc.replies(parts, joiner=' | ', prefixNick=False)
+
+    pending = wrap(pending, [])
+
+    def listusers(self, irc, msg, args):
+        """(no arguments)
+
+        List all confirmed ZNC accounts.
+        """
+        if not self._is_admin(irc, msg):
+            irc.reply('This command is restricted to admins.', prefixNick=True)
+            return
+        rows = self._db_execute(
+            "SELECT username, network, admin_nick, last_seen FROM accounts "
+            "WHERE status='confirmed' ORDER BY username")
+        if not rows:
+            irc.reply('No confirmed accounts.')
+            return
+        parts = []
+        for r in rows:
+            seen = (time.strftime('%Y-%m-%d', time.gmtime(r['last_seen']))
+                    if r['last_seen'] else 'never')
+            parts.append('{} ({}, confirmed by {}, last seen: {})'.format(
+                r['username'], r['network'], r['admin_nick'] or '?', seen))
+        irc.replies(parts, joiner=' | ', prefixNick=False)
+
+    listusers = wrap(listusers, [])
+
+    def adddenied(self, irc, msg, args, network):
+        """<network>
+
+        Add a network name to the denied list. Requests for this network
+        will be rejected.
+        """
+        if not self._is_admin(irc, msg):
+            irc.reply('This command is restricted to admins.', prefixNick=True)
+            return
+        self._db_execute(
+            "INSERT OR REPLACE INTO denied_networks (network) VALUES (?)",
+            (network.lower(),))
+        irc.reply('Network \'{}\' added to deny list.'.format(network))
+
+    adddenied = wrap(adddenied, ['something'])
+
+    def removedenied(self, irc, msg, args, network):
+        """<network>
+
+        Remove a network name from the denied list.
+        """
+        if not self._is_admin(irc, msg):
+            irc.reply('This command is restricted to admins.', prefixNick=True)
+            return
+        self._db_execute(
+            "DELETE FROM denied_networks WHERE network=? COLLATE NOCASE",
+            (network,))
+        irc.reply('Network \'{}\' removed from deny list.'.format(network))
+
+    removedenied = wrap(removedenied, ['something'])
+
+    def listdenied(self, irc, msg, args):
+        """(no arguments)
+
+        List all networks on the deny list.
+        """
+        rows = self._db_execute("SELECT network FROM denied_networks ORDER BY network")
+        if not rows:
+            irc.reply('Deny list is empty.')
+            return
+        irc.reply('Denied networks: {}'.format(', '.join(r['network'] for r in rows)))
+
+    listdenied = wrap(listdenied, [])
+
+    def checkstale(self, irc, msg, args):
+        """(no arguments)
+
+        Manually trigger inactive account cleanup.
+        """
+        if not self._is_admin(irc, msg):
+            irc.reply('This command is restricted to admins.', prefixNick=True)
+            return
+        self._stale_check_task()
+        irc.reply('Stale account check complete.')
+
+    checkstale = wrap(checkstale, [])
+
+
+Class = ZNCManager
