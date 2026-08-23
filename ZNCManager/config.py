@@ -53,6 +53,13 @@ conf.registerGlobalValue(ZNCManager, 'defaultNetModules',
     registry.SpaceSeparatedSetOfStrings(set(), """Space-separated list of ZNC
     network-level modules to load for every new account."""))
 
+conf.registerGlobalValue(ZNCManager, 'defaultRealName',
+    registry.String('{username}', """RealName set for new ZNC accounts.
+    Use {username} as a placeholder for the account name."""))
+
+conf.registerGlobalValue(ZNCManager, 'defaultQuitMsg',
+    registry.String('Bye', """Quit message set for new ZNC accounts."""))
+
 conf.registerGroup(ZNCManager, 'smtp')
 
 conf.registerGlobalValue(ZNCManager.smtp, 'host',

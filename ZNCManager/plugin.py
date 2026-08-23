@@ -132,15 +132,17 @@ class ZNCManager(callbacks.Plugin):
         irc.sendMsg(ircmsgs.privmsg(target, cmd))
 
     def _provision_account(self, irc, username, password, network, server, port):
+        realname = self.registryValue('defaultRealName').replace('{username}', username)
+        quitmsg  = self.registryValue('defaultQuitMsg')
         self._cp(irc, 'AddUser {} {}'.format(username, password))
-        self._cp(irc, 'Set RealName {} {}'.format(username, username))
+        self._cp(irc, 'Set RealName {} {}'.format(username, realname))
         self._cp(irc, 'Set Ident {} {}'.format(username, username))
         self._cp(irc, 'Set DenySetRealName {} true'.format(username))
         self._cp(irc, 'Set DenySetIdent {} true'.format(username))
         self._cp(irc, 'Set DenyAddNetwork {} true'.format(username))
         self._cp(irc, 'Set DenyLoadMod {} true'.format(username))
         self._cp(irc, 'Set DenySetBindHost {} true'.format(username))
-        self._cp(irc, 'Set QuitMsg {} Bye'.format(username))
+        self._cp(irc, 'Set QuitMsg {} {}'.format(username, quitmsg))
 
         bind_hosts = list(self.registryValue('bindHosts'))
         if bind_hosts:
