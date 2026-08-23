@@ -475,19 +475,41 @@ class ZNCManager(callbacks.Plugin):
 
         email = row['email']
         if email:
+            if znc_ssl:
+                port_line = 'Port: {} (SSL)\n'.format(znc_ssl)
+                pass_format = '{}/{}:{}'.format(username, row['network'], password)
+            elif znc_port:
+                port_line = 'Port: {}\n'.format(znc_port)
+                pass_format = '{}/{}:{}'.format(username, row['network'], password)
+            else:
+                port_line = ''
+                pass_format = '{}/{}:{}'.format(username, row['network'], password)
             body = (
                 'Hello {},\n\n'
-                'Your ZNC account has been approved.\n\n'
-                'Host: {}\n'
+                'Your ZNC bouncer account has been approved. '
+                'ZNC keeps you connected to IRC even when your client is offline.\n\n'
+                '--- Connection details ---\n'
+                'Server:   {}\n'
                 '{}'
                 'Username: {}\n'
                 'Password: {}\n\n'
-                'Connect your IRC client to ZNC using these details.\n'
+                '--- How to connect ---\n'
+                'In your IRC client, connect to the server above and use these '
+                'credentials:\n'
+                '  Server password: {}\n\n'
+                'The password format "username/network:password" tells ZNC which '
+                'IRC network to connect you to.\n\n'
+                'If your client has separate username and password fields:\n'
+                '  Username: {}\n'
+                '  Password: {}\n\n'
+                'Having trouble? Ask in the channel where you requested your account.\n'
             ).format(
                 username,
                 znc_host,
-                'SSL Port: {}\n'.format(znc_ssl) if znc_ssl else
-                'Port: {}\n'.format(znc_port) if znc_port else '',
+                port_line,
+                username,
+                password,
+                pass_format,
                 username,
                 password,
             )
