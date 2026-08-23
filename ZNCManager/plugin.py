@@ -507,15 +507,16 @@ class ZNCManager(callbacks.Plugin):
             irc.reply('This command is restricted to admins.', prefixNick=True)
             return
         row = self._db_one(
-            "SELECT 1 FROM accounts WHERE username=? COLLATE NOCASE "
+            "SELECT requestor_host FROM accounts WHERE username=? COLLATE NOCASE "
             "AND status='pending'", (username,))
         if not row:
             irc.reply('No pending request found for \'{}\'.'.format(username))
             return
-        now = time.time()
+        host = row['requestor_host']
         self._db_execute(
-            "UPDATE accounts SET status='denied', admin_nick=?, updated_at=? "
-            "WHERE username=? COLLATE NOCASE", (msg.nick, now, username))
+            "DELETE FROM accounts WHERE username=? COLLATE NOCASE", (username,))
+        self._db_execute(
+            "DELETE FROM host_requests WHERE host=?", (host,))
 
         req_chan = self.registryValue('requestChannel')
         deny_msg = '{} — request denied by @{}{}.'.format(
