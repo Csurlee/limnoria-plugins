@@ -7,6 +7,7 @@ import sqlite3
 import smtplib
 import threading
 import calendar
+import subprocess
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
@@ -23,6 +24,14 @@ from supybot.commands import wrap, optional, rest, getopts
 _RE_USERNAME = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,15}$')
 _RE_EMAIL    = re.compile(r'^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$')
 _RE_PORT     = re.compile(r'^\+?\d+$')
+
+_VHOST_ULA_PREFIX = 'fd10:0:10'
+_VHOST_VIP_PREFIX = '2a02:8070:2780:18e0'
+_VHOST_ULA_START  = 0x13
+_VHOST_VIP_START  = 0xcc03
+_VHOST_SLOT_START = 3
+_VHOST_COUNT      = 20
+_IDENT_HELPER     = '/usr/local/bin/znc-set-ident'
 
 
 def _day_start():
@@ -82,7 +91,8 @@ class ZNCManager(callbacks.Plugin):
                 password       TEXT,
                 created_at     REAL    NOT NULL,
                 updated_at     REAL    NOT NULL,
-                last_seen      REAL
+                last_seen      REAL,
+                vhost_slot     INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_accounts_username
                 ON accounts(username COLLATE NOCASE);
@@ -96,8 +106,32 @@ class ZNCManager(callbacks.Plugin):
                 request_count INTEGER NOT NULL DEFAULT 1,
                 last_request  REAL    NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS vhosts (
+                slot     INTEGER PRIMARY KEY,
+                ula_ip   TEXT NOT NULL,
+                vip      TEXT NOT NULL,
+                service  TEXT NOT NULL,
+                username TEXT
+            );
         """)
+        # Migration: add vhost_slot to existing installs
+        try:
+            c.execute("ALTER TABLE accounts ADD COLUMN vhost_slot INTEGER")
+        except sqlite3.OperationalError:
+            pass
         c.close()
+        self._populate_vhosts()
+
+    def _populate_vhosts(self):
+        for i in range(_VHOST_COUNT):
+            slot = _VHOST_SLOT_START + i
+            ula  = '{}::{:x}'.format(_VHOST_ULA_PREFIX, _VHOST_ULA_START + i)
+            vip  = '{}::{:x}'.format(_VHOST_VIP_PREFIX, _VHOST_VIP_START + i)
+            svc  = 'oidentd-slot{}'.format(slot)
+            self._db_execute(
+                "INSERT OR IGNORE INTO vhosts (slot, ula_ip, vip, service, username) "
+                "VALUES (?, ?, ?, ?, NULL)",
+                (slot, ula, vip, svc))
 
     def _db_execute(self, sql, params=()):
         with self._db_lock:
@@ -131,7 +165,8 @@ class ZNCManager(callbacks.Plugin):
         target = '{}controlpanel'.format(prefix)
         irc.sendMsg(ircmsgs.privmsg(target, cmd))
 
-    def _provision_account(self, irc, username, password, network, server, port):
+    def _provision_account(self, irc, username, password, network, server, port,
+                           bind_host=None):
         realname = self.registryValue('defaultRealName').replace('{username}', username)
         quitmsg  = self.registryValue('defaultQuitMsg')
         self._cp(irc, 'AddUser {} {}'.format(username, password))
@@ -144,10 +179,13 @@ class ZNCManager(callbacks.Plugin):
         self._cp(irc, 'Set DenySetBindHost {} true'.format(username))
         self._cp(irc, 'Set QuitMsg {} {}'.format(username, quitmsg))
 
-        bind_hosts = list(self.registryValue('bindHosts'))
-        if bind_hosts:
-            chosen = random.choice(bind_hosts)
-            self._cp(irc, 'Set BindHost {} {}'.format(username, chosen))
+        if bind_host:
+            self._cp(irc, 'Set BindHost {} {}'.format(username, bind_host))
+        else:
+            bind_hosts = list(self.registryValue('bindHosts'))
+            if bind_hosts:
+                chosen = random.choice(bind_hosts)
+                self._cp(irc, 'Set BindHost {} {}'.format(username, chosen))
 
         self._cp(irc, 'AddNetwork {} {}'.format(username, network))
         self._cp(irc, 'AddServer {} {} {} {}'.format(username, network, server, port))
@@ -160,6 +198,36 @@ class ZNCManager(callbacks.Plugin):
 
     def _delete_znc_user(self, irc, username):
         self._cp(irc, 'DelUser {}'.format(username))
+
+    # ------------------------------------------------------------------
+    # oidentd vhost helper
+    # ------------------------------------------------------------------
+
+    def _update_oidentd_slot(self, slot, ident):
+        try:
+            result = subprocess.run(
+                ['sudo', _IDENT_HELPER, str(slot), ident],
+                capture_output=True, text=True, timeout=15)
+            if result.returncode != 0:
+                self.log.warning(
+                    'ZNCManager: znc-set-ident slot %s failed: %s', slot, result.stderr.strip())
+            else:
+                self.log.info(
+                    'ZNCManager: oidentd slot %s updated to %s', slot, ident)
+        except Exception as e:
+            self.log.warning('ZNCManager: oidentd update error: %s', e)
+
+    def _release_vhost_slot(self, username):
+        row = self._db_one(
+            "SELECT slot FROM vhosts WHERE username=? COLLATE NOCASE", (username,))
+        if row:
+            slot = row['slot']
+            placeholder = 'slot{}'.format(slot)
+            self._db_execute(
+                "UPDATE vhosts SET username=NULL WHERE slot=?", (slot,))
+            world.SupyThread(
+                target=self._update_oidentd_slot,
+                args=(slot, placeholder)).start()
 
     # ------------------------------------------------------------------
     # Permission helpers
@@ -219,6 +287,7 @@ class ZNCManager(callbacks.Plugin):
         pruned = []
         for row in rows:
             username = row['username']
+            self._release_vhost_slot(username)
             for irc in world.ircs:
                 self._delete_znc_user(irc, username)
                 break
@@ -267,17 +336,44 @@ class ZNCManager(callbacks.Plugin):
     # User commands
     # ------------------------------------------------------------------
 
-    def request(self, irc, msg, args, username, email, network, server, port):
-        """<username> <email> <network> <server> <port>
+    def vhosts(self, irc, msg, args):
+        """(no arguments)
+
+        List available vhost slots. Use the slot number with !request to
+        pick a specific vhost. Admins see full assignment info.
+        """
+        if self._is_admin(irc, msg):
+            rows = self._db_execute(
+                "SELECT slot, vip, username FROM vhosts ORDER BY slot")
+            if not rows:
+                irc.reply('No vhosts configured.')
+                return
+            parts = ['slot{}: {} — {}'.format(
+                r['slot'], r['vip'], r['username'] or 'free') for r in rows]
+        else:
+            rows = self._db_execute(
+                "SELECT slot, vip FROM vhosts WHERE username IS NULL ORDER BY slot")
+            if not rows:
+                irc.reply('No vhost slots are currently available.')
+                return
+            parts = ['slot{}: {}'.format(r['slot'], r['vip']) for r in rows]
+            irc.reply('Available vhosts ({} free):'.format(len(rows)))
+
+        for i in range(0, len(parts), 3):
+            irc.reply(' | '.join(parts[i:i+3]), prefixNick=False)
+
+    vhosts = wrap(vhosts, [])
+
+    def request(self, irc, msg, args, username, email, network, server, port, slot):
+        """<username> <email> <network> <server> <port> [<slot>]
 
         Request a ZNC account. Port may be prefixed with + for SSL
-        (e.g. +6697). Example: !request Alice alice@example.com libera
-        irc.libera.chat +6697
+        (e.g. +6697). Optionally specify a vhost slot number from !vhosts.
+        Example: !request Alice alice@example.com libera irc.libera.chat +6697 5
         """
-        req_chan = self.registryValue('requestChannel')
+        req_chan  = self.registryValue('requestChannel')
         admin_chan = self.registryValue('adminChannel')
 
-        # Validate inputs
         if not _RE_USERNAME.match(username):
             irc.reply(
                 'Invalid username. Must start with a letter, max 16 characters, '
@@ -337,12 +433,43 @@ class ZNCManager(callbacks.Plugin):
                 prefixNick=True)
             return
 
+        # Vhost slot resolution
+        vhost_row = None
+        if slot is not None:
+            slot_num = re.sub(r'[^0-9]', '', str(slot))
+            if not slot_num:
+                irc.reply(
+                    'Invalid slot number. Use !vhosts to see available slots.',
+                    prefixNick=True)
+                return
+            slot_num = int(slot_num)
+            vhost_row = self._db_one(
+                "SELECT slot, ula_ip, vip FROM vhosts "
+                "WHERE slot=? AND username IS NULL", (slot_num,))
+            if not vhost_row:
+                irc.reply(
+                    'Slot {} is not available. Use !vhosts to see free slots.'
+                    .format(slot_num),
+                    prefixNick=True)
+                return
+        else:
+            vhost_row = self._db_one(
+                "SELECT slot, ula_ip, vip FROM vhosts "
+                "WHERE username IS NULL ORDER BY slot LIMIT 1")
+
         now = time.time()
         self._db_execute(
             "INSERT INTO accounts "
             "(username, email, network, server, port, requestor_nick, requestor_host, "
-            "status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,'pending',?,?)",
-            (username, email, network, server, port, msg.nick, host, now, now))
+            "status, created_at, updated_at, vhost_slot) "
+            "VALUES (?,?,?,?,?,?,?,'pending',?,?,?)",
+            (username, email, network, server, port, msg.nick, host, now, now,
+             vhost_row['slot'] if vhost_row else None))
+
+        if vhost_row:
+            self._db_execute(
+                "UPDATE vhosts SET username=? WHERE slot=?",
+                (username, vhost_row['slot']))
 
         if host_row:
             self._db_execute(
@@ -353,22 +480,45 @@ class ZNCManager(callbacks.Plugin):
                 "INSERT INTO host_requests (host, request_count, last_request) "
                 "VALUES (?, 1, ?)", (host, now))
 
+        vhost_info = ' vhost: {}'.format(vhost_row['vip']) if vhost_row else ''
         irc.reply(
-            'Success! Your new ZNC with ident ({}) will now be handled by a staff '
-            'member. You will receive a response via email within 12 hours, usually '
-            'sooner. Please check your spam folder as well!'.format(username),
+            'Success! Your new ZNC with ident ({}){} will now be handled by a '
+            'staff member. You will receive a response via email within 12 hours, '
+            'usually sooner. Please check your spam folder as well!'.format(
+                username, vhost_info),
             prefixNick=True)
 
         if admin_chan:
             irc.queueMsg(ircmsgs.privmsg(
                 admin_chan,
-                '[ZNC REQUEST] {} requests account \'{}\' ({}) on {}/{}:{} '
+                '[ZNC REQUEST] {} requests account \'{}\' ({}) on {}/{}:{}{} '
                 '— !confirm {} or !deny {}'.format(
                     msg.nick, username, email, network, server, port,
+                    ' vhost={}'.format(vhost_row['vip']) if vhost_row else '',
                     username, username)))
 
+        body = (
+            'Hello {},\n\n'
+            'We have received your ZNC bouncer account request.\n\n'
+            'Your request is now being reviewed by our staff and will be '
+            'processed shortly. You will receive another email once your '
+            'account is ready.\n\n'
+            '--- Request details ---\n'
+            'Username: {}\n'
+            'Network:  {}\n'
+            'Server:   {}:{}\n'
+            '{}'
+            '\nPlease check your spam folder if you do not receive a '
+            'follow-up email within 12 hours.\n'
+        ).format(username, username, network, server, port,
+                 'Vhost:    {}\n'.format(vhost_row['vip']) if vhost_row else '')
+        world.SupyThread(
+            target=self._send_email,
+            args=(email, 'Your ZNC request has been received', body)
+        ).start()
+
     request = wrap(request, ['something', 'something', 'something',
-                              'something', 'something'])
+                              'something', 'something', optional('something')])
 
     def status(self, irc, msg, args, username):
         """<username>
@@ -376,22 +526,25 @@ class ZNCManager(callbacks.Plugin):
         Show the status of a ZNC account request.
         """
         row = self._db_one(
-            "SELECT status, admin_nick, created_at FROM accounts "
-            "WHERE username=? COLLATE NOCASE", (username,))
+            "SELECT a.status, a.admin_nick, a.created_at, v.vip "
+            "FROM accounts a LEFT JOIN vhosts v ON a.vhost_slot = v.slot "
+            "WHERE a.username=? COLLATE NOCASE", (username,))
         if not row:
             irc.reply('No request found for \'{}\'.'.format(username))
             return
         status = row['status']
         admin  = row['admin_nick'] or 'unknown'
         ts     = time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(row['created_at']))
+        vip    = ' | vhost: {}'.format(row['vip']) if row['vip'] else ''
         if status == 'pending':
-            irc.reply('\'{}\' — pending since {}.'.format(username, ts))
+            irc.reply('\'{}\' — pending since {}{}.'.format(username, ts, vip))
         elif status == 'confirmed':
-            irc.reply('\'{}\' — confirmed by {} on {}.'.format(username, admin, ts))
+            irc.reply('\'{}\' — confirmed by {} on {}{}.'.format(
+                username, admin, ts, vip))
         elif status == 'denied':
             irc.reply('\'{}\' — denied by {} on {}.'.format(username, admin, ts))
         else:
-            irc.reply('\'{}\' — status: {}.'.format(username, status))
+            irc.reply('\'{}\' — status: {}{}.'.format(username, status, vip))
 
     status = wrap(status, ['something'])
 
@@ -401,7 +554,7 @@ class ZNCManager(callbacks.Plugin):
         Delete your own ZNC account. Admins may purge any account.
         """
         row = self._db_one(
-            "SELECT requestor_nick, status FROM accounts "
+            "SELECT requestor_nick, requestor_host, status FROM accounts "
             "WHERE username=? COLLATE NOCASE", (username,))
         if not row:
             irc.reply('No account found for \'{}\'.'.format(username))
@@ -415,9 +568,13 @@ class ZNCManager(callbacks.Plugin):
         if not is_owner and not self._is_admin(irc, msg):
             irc.reply('You can only purge your own account.', prefixNick=True)
             return
+        host = row['requestor_host']
+        self._release_vhost_slot(username)
         self._delete_znc_user(irc, username)
         self._db_execute(
             "DELETE FROM accounts WHERE username=? COLLATE NOCASE", (username,))
+        self._db_execute(
+            "DELETE FROM host_requests WHERE host=?", (host,))
         irc.reply('Account \'{}\' has been deleted.'.format(username))
 
     purge = wrap(purge, ['something'])
@@ -435,17 +592,26 @@ class ZNCManager(callbacks.Plugin):
             irc.reply('This command is restricted to admins.', prefixNick=True)
             return
         row = self._db_one(
-            "SELECT username, email, network, server, port FROM accounts "
-            "WHERE username=? COLLATE NOCASE AND status='pending'", (username,))
+            "SELECT a.username, a.email, a.network, a.server, a.port, "
+            "a.vhost_slot, v.ula_ip, v.vip, v.slot "
+            "FROM accounts a LEFT JOIN vhosts v ON a.vhost_slot = v.slot "
+            "WHERE a.username=? COLLATE NOCASE AND a.status='pending'", (username,))
         if not row:
             irc.reply(
                 'No pending request found for \'{}\'.'.format(username))
             return
 
-        password = _randpw(16)
+        password   = _randpw(16)
+        bind_host  = row['ula_ip']  # None if no vhost slot assigned
         self._provision_account(
             irc, row['username'], password,
-            row['network'], row['server'], row['port'])
+            row['network'], row['server'], row['port'],
+            bind_host=bind_host)
+
+        if row['slot'] is not None:
+            world.SupyThread(
+                target=self._update_oidentd_slot,
+                args=(row['slot'], row['username'])).start()
 
         now = time.time()
         self._db_execute(
@@ -456,7 +622,6 @@ class ZNCManager(callbacks.Plugin):
         znc_host = self.registryValue('zncHost')
         znc_port = self.registryValue('zncPort')
         znc_ssl  = self.registryValue('zncSSLPort')
-        port_info = ''
         if znc_ssl:
             port_info = 'SSL: {}:{}'.format(znc_host, znc_ssl)
         elif znc_port:
@@ -464,9 +629,10 @@ class ZNCManager(callbacks.Plugin):
         else:
             port_info = znc_host
 
+        vhost_info = ' | vhost: {}'.format(row['vip']) if row['vip'] else ''
         irc.reply(
-            'Confirmed {}. Login — {} | user: {} | pass: {}'.format(
-                username, port_info, row['username'], password))
+            'Confirmed {}. Login — {} | user: {} | pass: {}{}'.format(
+                username, port_info, row['username'], password, vhost_info))
 
         req_chan = self.registryValue('requestChannel')
         if req_chan:
@@ -478,49 +644,144 @@ class ZNCManager(callbacks.Plugin):
         email = row['email']
         if email:
             if znc_ssl:
-                port_line = 'Port: {} (SSL)\n'.format(znc_ssl)
-                pass_format = '{}/{}:{}'.format(username, row['network'], password)
+                port_line    = 'Port: {} (SSL)\n'.format(znc_ssl)
+                pass_format  = '{}/{}:{}'.format(username, row['network'], password)
             elif znc_port:
-                port_line = 'Port: {}\n'.format(znc_port)
-                pass_format = '{}/{}:{}'.format(username, row['network'], password)
+                port_line    = 'Port: {}\n'.format(znc_port)
+                pass_format  = '{}/{}:{}'.format(username, row['network'], password)
             else:
-                port_line = ''
-                pass_format = '{}/{}:{}'.format(username, row['network'], password)
+                port_line    = ''
+                pass_format  = '{}/{}:{}'.format(username, row['network'], password)
+            vhost_line = 'Vhost:    {}\n'.format(row['vip']) if row['vip'] else ''
             body = (
                 'Hello {},\n\n'
-                'Your ZNC bouncer account has been approved. '
-                'ZNC keeps you connected to IRC even when your client is offline.\n\n'
+                'Your ZNC bouncer account has been approved.\n\n'
                 '--- Connection details ---\n'
                 'Server:   {}\n'
                 '{}'
                 'Username: {}\n'
-                'Password: {}\n\n'
-                '--- How to connect ---\n'
-                'In your IRC client, connect to the server above and use these '
-                'credentials:\n'
-                '  Server password: {}\n\n'
-                'The password format "username/network:password" tells ZNC which '
-                'IRC network to connect you to.\n\n'
-                'If your client has separate username and password fields:\n'
+                'Password: {}\n'
+                '{}'
+                '\n--- How to connect ---\n'
+                'Server password: {}\n\n'
+                'If your client has separate fields:\n'
                 '  Username: {}\n'
                 '  Password: {}\n\n'
                 'Having trouble? Ask in the channel where you requested your account.\n'
             ).format(
-                username,
-                znc_host,
-                port_line,
-                username,
-                password,
-                pass_format,
-                username,
-                password,
-            )
+                username, znc_host, port_line, username, password,
+                vhost_line, pass_format, username, password)
             world.SupyThread(
                 target=self._send_email,
                 args=(email, 'Your ZNC account is ready', body)
             ).start()
 
     confirm = wrap(confirm, ['something'])
+
+    def adduser(self, irc, msg, args, username, email, network, server, port, channels):
+        """<username> <email> <network> <server> <port> <#channel1 #channel2 ...>
+
+        Instantly create and provision a ZNC account without a request.
+        Channels are joined automatically. Admin only.
+        """
+        if not self._is_admin(irc, msg):
+            irc.reply('This command is restricted to admins.', prefixNick=True)
+            return
+
+        if not _RE_USERNAME.match(username):
+            irc.reply(
+                'Invalid username. Must start with a letter, max 16 chars, '
+                'letters/digits/underscores only.',
+                prefixNick=True)
+            return
+        if not _RE_EMAIL.match(email):
+            irc.reply('Invalid email address.', prefixNick=True)
+            return
+        if not _RE_PORT.match(port):
+            irc.reply('Invalid port.', prefixNick=True)
+            return
+
+        existing = self._db_one(
+            "SELECT status FROM accounts WHERE username=? COLLATE NOCASE",
+            (username,))
+        if existing:
+            irc.reply(
+                'Username \'{}\' is already taken.'.format(username),
+                prefixNick=True)
+            return
+
+        chan_list = [c for c in channels.split() if c.startswith(('#', '&'))]
+
+        vhost_row = self._db_one(
+            "SELECT slot, ula_ip, vip FROM vhosts "
+            "WHERE username IS NULL ORDER BY slot LIMIT 1")
+
+        password = _randpw(16)
+        now = time.time()
+
+        self._db_execute(
+            "INSERT INTO accounts "
+            "(username, email, network, server, port, requestor_nick, requestor_host, "
+            "status, admin_nick, password, created_at, updated_at, last_seen, vhost_slot) "
+            "VALUES (?,?,?,?,?,?,?,'confirmed',?,?,?,?,?,?)",
+            (username, email, network, server, port, msg.nick, msg.host,
+             msg.nick, password, now, now, now,
+             vhost_row['slot'] if vhost_row else None))
+
+        if vhost_row:
+            self._db_execute(
+                "UPDATE vhosts SET username=? WHERE slot=?",
+                (username, vhost_row['slot']))
+            world.SupyThread(
+                target=self._update_oidentd_slot,
+                args=(vhost_row['slot'], username)).start()
+
+        self._provision_account(
+            irc, username, password, network, server, port,
+            bind_host=vhost_row['ula_ip'] if vhost_row else None)
+
+        for chan in chan_list:
+            self._cp(irc, 'AddChan {} {} {}'.format(username, network, chan))
+
+        znc_host = self.registryValue('zncHost')
+        znc_port = self.registryValue('zncPort')
+        znc_ssl  = self.registryValue('zncSSLPort')
+        if znc_ssl:
+            port_info = 'SSL: {}:{}'.format(znc_host, znc_ssl)
+        elif znc_port:
+            port_info = '{}:{}'.format(znc_host, znc_port)
+        else:
+            port_info = znc_host
+
+        vhost_info = ' | vhost: {}'.format(vhost_row['vip']) if vhost_row else ''
+        chan_info = ' | channels: {}'.format(' '.join(chan_list)) if chan_list else ''
+        irc.reply(
+            'Created {}. Login — {} | user: {} | pass: {}{}{}'.format(
+                username, port_info, username, password, vhost_info, chan_info))
+
+        if email:
+            world.SupyThread(
+                target=self._send_email,
+                args=(email, 'Your ZNC account is ready', (
+                    'Hello {},\n\n'
+                    'Your ZNC bouncer account has been created.\n\n'
+                    '--- Connection details ---\n'
+                    'Server:   {}\n'
+                    'Username: {}\n'
+                    'Password: {}\n'
+                    '{}'
+                    '{}'
+                    '\nServer password: {}/{}\n'
+                ).format(
+                    username, znc_host, username, password,
+                    'Port: {} (SSL)\n'.format(znc_ssl) if znc_ssl else
+                    'Port: {}\n'.format(znc_port) if znc_port else '',
+                    'Vhost: {}\n'.format(vhost_row['vip']) if vhost_row else '',
+                    username, password))
+            ).start()
+
+    adduser = wrap(adduser, ['something', 'something', 'something',
+                              'something', 'something', rest('something')])
 
     def deny(self, irc, msg, args, username, reason):
         """<username> [<reason>]
@@ -537,6 +798,10 @@ class ZNCManager(callbacks.Plugin):
             irc.reply('No pending request found for \'{}\'.'.format(username))
             return
         host = row['requestor_host']
+        # Release vhost slot reserved during request
+        self._db_execute(
+            "UPDATE vhosts SET username=NULL WHERE username=? COLLATE NOCASE",
+            (username,))
         self._db_execute(
             "DELETE FROM accounts WHERE username=? COLLATE NOCASE", (username,))
         self._db_execute(
@@ -561,14 +826,18 @@ class ZNCManager(callbacks.Plugin):
             irc.reply('This command is restricted to admins.', prefixNick=True)
             return
         row = self._db_one(
-            "SELECT status FROM accounts WHERE username=? COLLATE NOCASE",
+            "SELECT status, requestor_host FROM accounts WHERE username=? COLLATE NOCASE",
             (username,))
         if not row:
             irc.reply('No account found for \'{}\'.'.format(username))
             return
+        self._release_vhost_slot(username)
         self._delete_znc_user(irc, username)
         self._db_execute(
             "DELETE FROM accounts WHERE username=? COLLATE NOCASE", (username,))
+        if row['requestor_host']:
+            self._db_execute(
+                "DELETE FROM host_requests WHERE host=?", (row['requestor_host'],))
         irc.reply('Account \'{}\' deleted.'.format(username))
 
     deluser = wrap(deluser, ['something'])
@@ -582,16 +851,19 @@ class ZNCManager(callbacks.Plugin):
             irc.reply('This command is restricted to admins.', prefixNick=True)
             return
         rows = self._db_execute(
-            "SELECT username, requestor_nick, network, email, created_at "
-            "FROM accounts WHERE status='pending' ORDER BY created_at")
+            "SELECT a.username, a.requestor_nick, a.network, a.email, "
+            "a.created_at, v.vip "
+            "FROM accounts a LEFT JOIN vhosts v ON a.vhost_slot = v.slot "
+            "WHERE a.status='pending' ORDER BY a.created_at")
         if not rows:
             irc.reply('No pending requests.')
             return
         parts = []
         for r in rows:
             ts = time.strftime('%m-%d %H:%M', time.gmtime(r['created_at']))
-            parts.append('{} ({}, {}, {}) @ {}'.format(
-                r['username'], r['requestor_nick'], r['email'], r['network'], ts))
+            vip = ' [{}]'.format(r['vip']) if r['vip'] else ''
+            parts.append('{} ({}, {}, {}){} @ {}'.format(
+                r['username'], r['requestor_nick'], r['email'], r['network'], vip, ts))
         irc.replies(parts, joiner=' | ', prefixNick=False)
 
     pending = wrap(pending, [])
@@ -605,8 +877,9 @@ class ZNCManager(callbacks.Plugin):
             irc.reply('This command is restricted to admins.', prefixNick=True)
             return
         rows = self._db_execute(
-            "SELECT username, network, admin_nick, last_seen FROM accounts "
-            "WHERE status='confirmed' ORDER BY username")
+            "SELECT a.username, a.network, a.admin_nick, a.last_seen, v.vip "
+            "FROM accounts a LEFT JOIN vhosts v ON a.vhost_slot = v.slot "
+            "WHERE a.status='confirmed' ORDER BY a.username")
         if not rows:
             irc.reply('No confirmed accounts.')
             return
@@ -614,8 +887,9 @@ class ZNCManager(callbacks.Plugin):
         for r in rows:
             seen = (time.strftime('%Y-%m-%d', time.gmtime(r['last_seen']))
                     if r['last_seen'] else 'never')
-            parts.append('{} ({}, confirmed by {}, last seen: {})'.format(
-                r['username'], r['network'], r['admin_nick'] or '?', seen))
+            vip = ' [{}]'.format(r['vip']) if r['vip'] else ''
+            parts.append('{} ({}, confirmed by {}, last seen: {}){}'.format(
+                r['username'], r['network'], r['admin_nick'] or '?', seen, vip))
         irc.replies(parts, joiner=' | ', prefixNick=False)
 
     listusers = wrap(listusers, [])
@@ -623,8 +897,7 @@ class ZNCManager(callbacks.Plugin):
     def adddenied(self, irc, msg, args, network):
         """<network>
 
-        Add a network name to the denied list. Requests for this network
-        will be rejected.
+        Add a network name to the denied list.
         """
         if not self._is_admin(irc, msg):
             irc.reply('This command is restricted to admins.', prefixNick=True)

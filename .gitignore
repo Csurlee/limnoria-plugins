@@ -3,3 +3,12 @@ __pycache__/
 *.pyo
 *.db
 local/
+backup/
+conf/
+data/
+logs/
+tmp/
+# root-level Limnoria runtime files
+__init__.py
+config.py
+plugin.py
