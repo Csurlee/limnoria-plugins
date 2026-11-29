@@ -18,12 +18,14 @@ import supybot.ircmsgs as ircmsgs
 import supybot.ircutils as ircutils
 import supybot.schedule as schedule
 import supybot.callbacks as callbacks
-from supybot.commands import wrap, optional, rest, getopts
+from supybot.commands import wrap, optional, rest
+
+from . import zncapi
+from .zncapi import ZNCError
 
 
 _RE_USERNAME = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,15}$')
 _RE_EMAIL    = re.compile(r'^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$')
-_RE_PORT     = re.compile(r'^\+?\d+$')
 
 _VHOST_ULA_PREFIX = 'fd10:0:10'
 _VHOST_VIP_PREFIX = '2a02:8070:2780:18e0'
@@ -56,9 +58,10 @@ class ZNCManager(callbacks.Plugin):
         self._db_lock = threading.Lock()
         self._db = None
         self._open_db()
+        self._talker = zncapi.Talker(self._send_to_znc)
         try:
             schedule.addPeriodicEvent(
-                self._stale_check_task, 86400, 'ZNCManager_stale', now=False)
+                self._start_stale_check, 86400, 'ZNCManager_stale', now=False)
         except AssertionError:
             pass
 
@@ -160,44 +163,116 @@ class ZNCManager(callbacks.Plugin):
     # ZNC controlpanel helpers
     # ------------------------------------------------------------------
 
-    def _cp(self, irc, cmd):
-        prefix = self.registryValue('controlpanelPrefix')
-        target = '{}controlpanel'.format(prefix)
-        irc.sendMsg(ircmsgs.privmsg(target, cmd))
+    def _znc_irc(self):
+        """The bot connection that goes through ZNC. Commands typed on any
+        network are carried out there, never on a plain IRC server."""
+        name = self.registryValue('zncNetwork')
+        irc = world.getIrc(name) if name else None
+        if irc is None:
+            raise ZNCError('set plugins.ZNCManager.zncNetwork to the network '
+                           'the bot reaches through ZNC')
+        return irc
 
-    def _provision_account(self, irc, username, password, network, server, port,
-                           bind_host=None):
-        realname = self.registryValue('defaultRealName').replace('{username}', username)
-        quitmsg  = self.registryValue('defaultQuitMsg')
-        self._cp(irc, 'AddUser {} {}'.format(username, password))
-        self._cp(irc, 'Set RealName {} {}'.format(username, realname))
-        self._cp(irc, 'Set Ident {} {}'.format(username, username))
-        self._cp(irc, 'Set DenySetRealName {} true'.format(username))
-        self._cp(irc, 'Set DenySetIdent {} true'.format(username))
-        self._cp(irc, 'Set DenyAddNetwork {} true'.format(username))
-        self._cp(irc, 'Set DenyLoadMod {} true'.format(username))
-        self._cp(irc, 'Set DenySetBindHost {} true'.format(username))
-        self._cp(irc, 'Set QuitMsg {} {}'.format(username, quitmsg))
-
-        if bind_host:
-            self._cp(irc, 'Set BindHost {} {}'.format(username, bind_host))
+    def _send_to_znc(self, module, text):
+        irc = self._znc_irc()
+        if module is None:
+            irc.sendMsg(ircmsgs.ping(text))
         else:
+            target = self.registryValue('controlpanelPrefix') + module
+            irc.sendMsg(ircmsgs.privmsg(target, text))
+
+    def inFilter(self, irc, msg):
+        """Takes ZNC module replies before anything else sees them, so the
+        bot does not treat them as commands and answer back."""
+        if irc.network == self.registryValue('zncNetwork'):
+            prefix = self.registryValue('controlpanelPrefix')
+            if (msg.command in ('PRIVMSG', 'NOTICE') and msg.nick
+                    and msg.nick.startswith(prefix) and msg.host == 'znc.in'):
+                self._talker.feed_reply(msg.nick[len(prefix):], msg.args[1])
+                return None
+            if msg.command == 'PONG':
+                self._talker.feed_pong(msg.args[-1])
+        return msg
+
+    def _cp(self, command, success):
+        return self._talker.expect('controlpanel', command, success)
+
+    def _provision_account(self, username, password, network, server, port,
+                           bind_host=None):
+        """Create the ZNC user. Raises ZNCError if it could not be created;
+        returns a list of problems with the later settings."""
+        self._cp('AddUser {} {}'.format(username, password), r'^User \S+ added!')
+        problems = []
+
+        def step(command, success):
+            try:
+                self._cp(command, success)
+            except ZNCError as e:
+                problems.append('{}: {}'.format(command.split()[0], e))
+
+        realname = self.registryValue('defaultRealName').replace('{username}', username)
+        step('Set RealName {} {}'.format(username, realname), r'^RealName = ')
+        step('Set Ident {} {}'.format(username, username), r'^Ident = ')
+        for var in ('DenySetRealName', 'DenySetIdent',
+                    'DenyLoadMod', 'DenySetBindHost'):
+            step('Set {} {} true'.format(var, username), '^{} = true'.format(var))
+        # Users cannot add networks of their own; addnetwork (admin) still can.
+        step('Set MaxNetworks {} 1'.format(username), r'^MaxNetworks = 1')
+        step('Set QuitMsg {} {}'.format(username, self.registryValue('defaultQuitMsg')),
+             r'^QuitMsg = ')
+        if not bind_host:
             bind_hosts = list(self.registryValue('bindHosts'))
-            if bind_hosts:
-                chosen = random.choice(bind_hosts)
-                self._cp(irc, 'Set BindHost {} {}'.format(username, chosen))
-
-        self._cp(irc, 'AddNetwork {} {}'.format(username, network))
-        self._cp(irc, 'AddServer {} {} {} {}'.format(username, network, server, port))
-
+            bind_host = random.choice(bind_hosts) if bind_hosts else None
+        if bind_host:
+            step('Set BindHost {} {}'.format(username, bind_host), r'^BindHost = ')
         for mod in self.registryValue('defaultModules'):
-            self._cp(irc, 'LoadModule {} {}'.format(username, mod))
+            step('LoadModule {} {}'.format(username, mod), r'^Loaded module ')
+        try:
+            self._add_network(username, network, server, port)
+        except ZNCError as e:
+            problems.append(str(e))
+        return problems
 
+    def _add_network(self, username, network, server, port, channels=()):
+        """Add a network with its server, default modules and channels."""
+        self._cp('AddNetwork {} {}'.format(username, network), r' added to user ')
+        self._cp('AddServer {} {} {} {}'.format(username, network, server, port),
+                 r'^Added IRC Server ')
         for mod in self.registryValue('defaultNetModules'):
-            self._cp(irc, 'LoadNetModule {} {} {}'.format(username, network, mod))
+            self._cp('LoadNetModule {} {} {}'.format(username, network, mod),
+                     r'^Loaded module ')
+        for chan in channels:
+            self._cp('AddChan {} {} {}'.format(username, network, chan),
+                     r'^Channel .* added to network ')
 
-    def _delete_znc_user(self, irc, username):
-        self._cp(irc, 'DelUser {}'.format(username))
+    def _delete_znc_user(self, username):
+        """Succeeds if the user is gone, including when it never existed."""
+        self._cp('DelUser {}'.format(username), r'deleted!$|does not exist')
+
+    def _connections(self):
+        users = zncapi.user_connections(
+            self._talker.run('status', 'ListAllUserNetworks'))
+        if not users:
+            raise ZNCError('could not read the ZNC user list '
+                           '(is the bot a ZNC admin?)')
+        return users
+
+    def _last_seen_map(self):
+        seen = zncapi.last_seen(self._talker.run('lastseen', 'Show'))
+        if not seen:
+            raise ZNCError('could not read *lastseen (load the module globally)')
+        return seen
+
+    def _blocked(self):
+        return zncapi.blocked_users(self._talker.run('blockuser', 'List'))
+
+    @staticmethod
+    def _find(mapping, name):
+        """(real name, value) for a case-insensitive key, or (None, None)."""
+        for key, value in mapping.items():
+            if key.lower() == name.lower():
+                return key, value
+        return None, None
 
     # ------------------------------------------------------------------
     # oidentd vhost helper
@@ -246,64 +321,61 @@ class ZNCManager(callbacks.Plugin):
         return False
 
     # ------------------------------------------------------------------
-    # IRC event handlers
-    # ------------------------------------------------------------------
-
-    def doJoin(self, irc, msg):
-        self._update_last_seen(msg.nick)
-
-    def doPrivmsg(self, irc, msg):
-        if ircutils.isChannel(msg.args[0]):
-            self._update_last_seen(msg.nick)
-
-    def _update_last_seen(self, nick):
-        self._db_execute(
-            "UPDATE accounts SET last_seen=?, updated_at=? "
-            "WHERE status='confirmed' AND username=? COLLATE NOCASE",
-            (time.time(), time.time(), nick))
-
-    def doNotice(self, irc, msg):
-        prefix = self.registryValue('controlpanelPrefix')
-        src = msg.nick or ''
-        if src.lower() == '{}controlpanel'.format(prefix).lower():
-            text = msg.args[1] if len(msg.args) > 1 else ''
-            if 'error' in text.lower():
-                self.log.warning('ZNCManager: controlpanel error: %s', text)
-            else:
-                self.log.debug('ZNCManager: controlpanel: %s', text)
-
-    # ------------------------------------------------------------------
     # Stale user cleanup
     # ------------------------------------------------------------------
 
+    def _start_stale_check(self):
+        # Waiting for ZNC's answers on the main thread would block them.
+        world.SupyThread(target=self._scheduled_stale_check,
+                         name='ZNCManager cleanup').start()
+
+    def _scheduled_stale_check(self):
+        try:
+            pruned = self._stale_check_task()
+        except ZNCError as e:
+            self.log.warning('ZNCManager: cleanup skipped: %s', e)
+            return
+        admin_chan = self.registryValue('adminChannel')
+        if pruned and admin_chan:
+            self._znc_irc().queueMsg(ircmsgs.privmsg(
+                admin_chan, 'Pruned {} inactive account(s): {}'.format(
+                    len(pruned), ', '.join(pruned))))
+
     def _stale_check_task(self):
+        """Delete accounts ZNC has not seen for inactiveDays. Judged by ZNC's
+        own data; if that cannot be read, nothing is deleted."""
+        connections = self._connections()
+        seen = self._last_seen_map()
+        blocked = self._blocked()
         cutoff = time.time() - self.registryValue('inactiveDays') * 86400
         rows = self._db_execute(
-            "SELECT username FROM accounts "
-            "WHERE status='confirmed' AND last_seen IS NOT NULL AND last_seen < ?",
-            (cutoff,))
-        if not rows:
-            return
+            "SELECT username, created_at, last_seen FROM accounts "
+            "WHERE status='confirmed'")
         pruned = []
         for row in rows:
             username = row['username']
+            name, state = self._find(connections, username)
+            seen_name, when = self._find(seen, username)
+            if name is None or seen_name is None:
+                continue  # unknown to ZNC, or unreadable date: see !audit
+            if state['clients'] or username.lower() in blocked:
+                continue
+            if when is None:  # never logged in: count from confirmation
+                when = row['last_seen'] or row['created_at']
+            if when >= cutoff:
+                continue
+            try:
+                self._delete_znc_user(name)
+            except ZNCError as e:
+                self.log.warning('ZNCManager: could not prune %s: %s', username, e)
+                continue
             self._release_vhost_slot(username)
-            for irc in world.ircs:
-                self._delete_znc_user(irc, username)
-                break
             self._db_execute(
-                "DELETE FROM accounts WHERE username=? COLLATE NOCASE",
-                (username,))
+                "DELETE FROM accounts WHERE username=? COLLATE NOCASE", (username,))
             pruned.append(username)
         if pruned:
-            admin_chan = self.registryValue('adminChannel')
-            msg_text = 'Pruned {} inactive account(s): {}'.format(
-                len(pruned), ', '.join(pruned))
-            self.log.info('ZNCManager: %s', msg_text)
-            if admin_chan:
-                for irc in world.ircs:
-                    irc.queueMsg(ircmsgs.privmsg(admin_chan, msg_text))
-                    break
+            self.log.info('ZNCManager: pruned %s', ', '.join(pruned))
+        return pruned
 
     # ------------------------------------------------------------------
     # Email helper
@@ -312,7 +384,7 @@ class ZNCManager(callbacks.Plugin):
     def _send_email(self, to_addr, subject, body):
         host = self.registryValue('smtp.host')
         if not host:
-            return
+            return False
         port     = self.registryValue('smtp.port')
         user     = self.registryValue('smtp.user')
         password = self.registryValue('smtp.password')
@@ -331,6 +403,8 @@ class ZNCManager(callbacks.Plugin):
                 smtp.sendmail(from_addr, [to_addr], msg.as_string())
         except Exception as e:
             self.log.warning('ZNCManager: email send failed: %s', e)
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # User commands
@@ -383,7 +457,10 @@ class ZNCManager(callbacks.Plugin):
         if not _RE_EMAIL.match(email):
             irc.reply('Invalid email address.', prefixNick=True)
             return
-        if not _RE_PORT.match(port):
+        if not (zncapi.valid_network(network) and zncapi.valid_server(server)):
+            irc.reply('Invalid network name or server address.', prefixNick=True)
+            return
+        if not zncapi.valid_port(port):
             irc.reply(
                 'Invalid port. Use digits, optionally prefixed with + for SSL '
                 '(e.g. 6667 or +6697).',
@@ -564,13 +641,19 @@ class ZNCManager(callbacks.Plugin):
                 'Account \'{}\' is not confirmed yet. '
                 'Use !deny to cancel a pending request (admins only).'.format(username))
             return
-        is_owner = ircutils.strEqual(msg.nick, row['requestor_nick'])
+        is_owner = (ircutils.strEqual(msg.nick, row['requestor_nick'])
+                    and msg.host == row['requestor_host'])
         if not is_owner and not self._is_admin(irc, msg):
-            irc.reply('You can only purge your own account.', prefixNick=True)
+            irc.reply('You can only purge your own account, from the host you '
+                      'requested it from.', prefixNick=True)
             return
         host = row['requestor_host']
+        try:
+            self._delete_znc_user(username)
+        except ZNCError as e:
+            irc.reply('ZNC did not delete \'{}\': {}'.format(username, e))
+            return
         self._release_vhost_slot(username)
-        self._delete_znc_user(irc, username)
         self._db_execute(
             "DELETE FROM accounts WHERE username=? COLLATE NOCASE", (username,))
         self._db_execute(
@@ -603,10 +686,17 @@ class ZNCManager(callbacks.Plugin):
 
         password   = _randpw(16)
         bind_host  = row['ula_ip']  # None if no vhost slot assigned
-        self._provision_account(
-            irc, row['username'], password,
-            row['network'], row['server'], row['port'],
-            bind_host=bind_host)
+        try:
+            problems = self._provision_account(
+                row['username'], password,
+                row['network'], row['server'], row['port'],
+                bind_host=bind_host)
+        except ZNCError as e:
+            irc.reply('ZNC did not create \'{}\', request stays pending: {}'
+                      .format(username, e))
+            return
+        if problems:
+            irc.reply('Warning, check this account: ' + '; '.join(problems))
 
         if row['slot'] is not None:
             world.SupyThread(
@@ -697,8 +787,9 @@ class ZNCManager(callbacks.Plugin):
         if not _RE_EMAIL.match(email):
             irc.reply('Invalid email address.', prefixNick=True)
             return
-        if not _RE_PORT.match(port):
-            irc.reply('Invalid port.', prefixNick=True)
+        if not (zncapi.valid_network(network) and zncapi.valid_server(server)
+                and zncapi.valid_port(port)):
+            irc.reply('Invalid network name, server or port.', prefixNick=True)
             return
 
         existing = self._db_one(
@@ -710,7 +801,7 @@ class ZNCManager(callbacks.Plugin):
                 prefixNick=True)
             return
 
-        chan_list = [c for c in channels.split() if c.startswith(('#', '&'))]
+        chan_list = [c for c in channels.split() if zncapi.valid_channel(c)]
 
         vhost_row = self._db_one(
             "SELECT slot, ula_ip, vip FROM vhosts "
@@ -718,6 +809,13 @@ class ZNCManager(callbacks.Plugin):
 
         password = _randpw(16)
         now = time.time()
+        try:
+            problems = self._provision_account(
+                username, password, network, server, port,
+                bind_host=vhost_row['ula_ip'] if vhost_row else None)
+        except ZNCError as e:
+            irc.reply('ZNC did not create \'{}\': {}'.format(username, e))
+            return
 
         self._db_execute(
             "INSERT INTO accounts "
@@ -736,12 +834,14 @@ class ZNCManager(callbacks.Plugin):
                 target=self._update_oidentd_slot,
                 args=(vhost_row['slot'], username)).start()
 
-        self._provision_account(
-            irc, username, password, network, server, port,
-            bind_host=vhost_row['ula_ip'] if vhost_row else None)
-
         for chan in chan_list:
-            self._cp(irc, 'AddChan {} {} {}'.format(username, network, chan))
+            try:
+                self._cp('AddChan {} {} {}'.format(username, network, chan),
+                         r'^Channel .* added to network ')
+            except ZNCError as e:
+                problems.append('{}: {}'.format(chan, e))
+        if problems:
+            irc.reply('Warning, check this account: ' + '; '.join(problems))
 
         znc_host = self.registryValue('zncHost')
         znc_port = self.registryValue('zncPort')
@@ -831,8 +931,12 @@ class ZNCManager(callbacks.Plugin):
         if not row:
             irc.reply('No account found for \'{}\'.'.format(username))
             return
+        try:
+            self._delete_znc_user(username)
+        except ZNCError as e:
+            irc.reply('ZNC did not delete \'{}\': {}'.format(username, e))
+            return
         self._release_vhost_slot(username)
-        self._delete_znc_user(irc, username)
         self._db_execute(
             "DELETE FROM accounts WHERE username=? COLLATE NOCASE", (username,))
         if row['requestor_host']:
@@ -945,10 +1049,284 @@ class ZNCManager(callbacks.Plugin):
         if not self._is_admin(irc, msg):
             irc.reply('This command is restricted to admins.', prefixNick=True)
             return
-        self._stale_check_task()
-        irc.reply('Stale account check complete.')
+        try:
+            pruned = self._stale_check_task()
+        except ZNCError as e:
+            irc.reply('Nothing deleted: {}'.format(e))
+            return
+        irc.reply('Stale account check complete, deleted: {}'.format(
+            ', '.join(pruned) or 'none'))
 
     checkstale = wrap(checkstale, [])
+
+    # ------------------------------------------------------------------
+    # Account and network management (admin)
+    # ------------------------------------------------------------------
+
+    def _managed(self, username):
+        """The bot's own confirmed account, else ZNCError. Password, block
+        and vhost changes are limited to these."""
+        row = self._db_one(
+            "SELECT username, email, vhost_slot, last_seen FROM accounts "
+            "WHERE username=? COLLATE NOCASE AND status='confirmed'", (username,))
+        if not row:
+            raise ZNCError('\'{}\' is not an account managed by this bot'
+                           .format(username))
+        return row
+
+    def _admin_action(self, irc, msg, action):
+        """Admin check, then run action() and reply with its result."""
+        if not self._is_admin(irc, msg):
+            irc.reply('This command is restricted to admins.', prefixNick=True)
+            return
+        try:
+            result = action()
+        except ZNCError as e:
+            result = 'Failed: {}'.format(e)
+        if result is not None:
+            irc.reply(result)
+
+    @staticmethod
+    def _check(**values):
+        checks = {'username': _RE_USERNAME.match, 'network': zncapi.valid_network,
+                  'server': zncapi.valid_server, 'port': zncapi.valid_port,
+                  'channel': zncapi.valid_channel}
+        for kind, value in values.items():
+            if not checks[kind](value):
+                raise ZNCError('invalid {}'.format(kind))
+
+    def _info_text(self, username):
+        self._check(username=username)
+        name, state = self._find(self._connections(), username)
+        if name is None:
+            raise ZNCError('no ZNC user \'{}\''.format(username))
+        parts = ['{}: {} client(s) attached'.format(name, state['clients'])]
+        parts.append('networks: ' + (', '.join(
+            '{} ({})'.format(n, 'on IRC' if up else 'offline')
+            for n, up in state['networks'].items()) or 'none'))
+        try:
+            seen_name, when = self._find(self._last_seen_map(), name)
+            if seen_name:
+                parts.append('last login: ' + (
+                    time.strftime('%Y-%m-%d %H:%M', time.localtime(when))
+                    if when else 'never'))
+        except ZNCError:
+            parts.append('last login: unknown')
+        if name.lower() in self._blocked():
+            parts.append('BLOCKED')
+        vhost = self._db_one(
+            "SELECT slot, vip FROM vhosts WHERE username=? COLLATE NOCASE", (name,))
+        if vhost:
+            parts.append('vhost: slot{} {}'.format(vhost['slot'], vhost['vip']))
+        return ' | '.join(parts)
+
+    def _online_text(self):
+        online = ['{} ({})'.format(n, s['clients'])
+                  for n, s in sorted(self._connections().items()) if s['clients']]
+        return 'Attached to ZNC: ' + (', '.join(online) or 'nobody')
+
+    def _audit_text(self):
+        rows = zncapi.parse_table(self._talker.run('controlpanel', 'ListUsers'))
+        if not rows:
+            raise ZNCError('could not read the ZNC user list')
+        znc = {r['Username'].lower(): r for r in rows}
+        ours = {r['username'].lower() for r in self._db_execute(
+            "SELECT username FROM accounts WHERE status='confirmed'")}
+        unknown = sorted(n for n, r in znc.items()
+                         if n not in ours and r.get('IsAdmin') != 'Yes')
+        missing = sorted(ours - set(znc))
+        return ('ZNC users the bot does not manage (admins not listed): {} | '
+                'bot accounts missing in ZNC: {}'.format(
+                    ', '.join(unknown) or 'none', ', '.join(missing) or 'none'))
+
+    def _reset_password(self, username):
+        """(new password, None if emailed) for a managed account."""
+        row = self._managed(username)
+        password = _randpw(16)
+        self._cp('Set Password {} {}'.format(row['username'], password),
+                 r'^Password has been changed')
+        self._db_execute(
+            "UPDATE accounts SET password=?, updated_at=? "
+            "WHERE username=? COLLATE NOCASE", (password, time.time(), username))
+        if row['email'] and self._send_email(
+                row['email'], 'Your new ZNC password',
+                'Hello {0},\n\nYour ZNC password was reset.\n\n'
+                'Username: {0}\nPassword: {1}\n'.format(row['username'], password)):
+            return None
+        return password
+
+    def _set_blocked(self, username, blocked):
+        row = self._managed(username)
+        if blocked:
+            self._talker.expect('blockuser', 'Block ' + row['username'], r'^Blocked ')
+            return 'Blocked {}.'.format(row['username'])
+        self._talker.expect('blockuser', 'Unblock ' + row['username'],
+                            r'^Unblocked |is not blocked')
+        # So the cleanup does not count the blocked time as inactivity.
+        self._db_execute(
+            "UPDATE accounts SET last_seen=? WHERE username=? COLLATE NOCASE",
+            (time.time(), username))
+        return 'Unblocked {}.'.format(row['username'])
+
+    def _set_vhost(self, username, slot):
+        row = self._managed(username)
+        target = self._db_one(
+            "SELECT slot, ula_ip, vip, username FROM vhosts WHERE slot=?", (slot,))
+        if not target or target['username']:
+            raise ZNCError('slot {} is not free (see vhosts)'.format(slot))
+        name = row['username']
+        self._cp('Set BindHost {} {}'.format(name, target['ula_ip']), r'^BindHost = ')
+        self._release_vhost_slot(name)
+        self._db_execute("UPDATE vhosts SET username=? WHERE slot=?", (name, slot))
+        self._db_execute(
+            "UPDATE accounts SET vhost_slot=? WHERE username=? COLLATE NOCASE",
+            (slot, name))
+        world.SupyThread(target=self._update_oidentd_slot, args=(slot, name)).start()
+        return ('{} now uses slot{} ({}). Use reconnect to apply it to a '
+                'running connection.'.format(name, slot, target['vip']))
+
+    def info(self, irc, msg, args, username):
+        """<username>
+
+        Connections, last login, block state and vhost of a ZNC user. Admin only.
+        """
+        self._admin_action(irc, msg, lambda: self._info_text(username))
+
+    info = wrap(info, ['something'])
+
+    def online(self, irc, msg, args):
+        """(no arguments)
+
+        Who has an IRC client attached to ZNC right now. Admin only.
+        """
+        self._admin_action(irc, msg, self._online_text)
+
+    online = wrap(online, [])
+
+    def audit(self, irc, msg, args):
+        """(no arguments)
+
+        Compare ZNC's users with the bot's accounts. Admin only.
+        """
+        self._admin_action(irc, msg, self._audit_text)
+
+    audit = wrap(audit, [])
+
+    def resetpass(self, irc, msg, args, username):
+        """<username>
+
+        Set a new password and email it; if no email can be sent, it is told
+        to you in private. Admin only.
+        """
+        def action():
+            password = self._reset_password(username)
+            if password is None:
+                return 'New password for {} sent by email.'.format(username)
+            irc.reply('New password for {}: {}'.format(username, password),
+                      private=True)
+            return None
+        self._admin_action(irc, msg, action)
+
+    resetpass = wrap(resetpass, ['something'])
+
+    def block(self, irc, msg, args, username):
+        """<username>
+
+        Suspend an account without deleting it. Admin only.
+        """
+        self._admin_action(irc, msg, lambda: self._set_blocked(username, True))
+
+    block = wrap(block, ['something'])
+
+    def unblock(self, irc, msg, args, username):
+        """<username>
+
+        Lift a block. Admin only.
+        """
+        self._admin_action(irc, msg, lambda: self._set_blocked(username, False))
+
+    unblock = wrap(unblock, ['something'])
+
+    def addnetwork(self, irc, msg, args, username, network, server, port, channels):
+        """<username> <network> <server> <port> [<#channel> ...]
+
+        Add a network to a ZNC user. Prefix the port with + for SSL.
+        Admin only.
+        """
+        def action():
+            chans = (channels or '').split()
+            self._check(username=username, network=network, server=server, port=port)
+            for chan in chans:
+                self._check(channel=chan)
+            self._add_network(username, network, server, port, chans)
+            return 'Added network {} ({} {}) to {}.{}'.format(
+                network, server, port, username,
+                ' Channels: ' + ' '.join(chans) if chans else '')
+        self._admin_action(irc, msg, action)
+
+    addnetwork = wrap(addnetwork, ['something', 'something', 'something',
+                                   'something', optional('text')])
+
+    def delnetwork(self, irc, msg, args, username, network):
+        """<username> <network>
+
+        Remove a network from a ZNC user. Admin only.
+        """
+        def action():
+            self._check(username=username, network=network)
+            return self._cp('DelNetwork {} {}'.format(username, network),
+                            r' deleted for user ')
+        self._admin_action(irc, msg, action)
+
+    delnetwork = wrap(delnetwork, ['something', 'something'])
+
+    def addchan(self, irc, msg, args, username, network, channel):
+        """<username> <network> <#channel>
+
+        Add a channel to a user's network. Admin only.
+        """
+        def action():
+            self._check(username=username, network=network, channel=channel)
+            return self._cp('AddChan {} {} {}'.format(username, network, channel),
+                            r'^Channel .* added to network ')
+        self._admin_action(irc, msg, action)
+
+    addchan = wrap(addchan, ['something', 'something', 'something'])
+
+    def delchan(self, irc, msg, args, username, network, channel):
+        """<username> <network> <#channel>
+
+        Remove a channel from a user's network. Admin only.
+        """
+        def action():
+            self._check(username=username, network=network, channel=channel)
+            return self._cp('DelChan {} {} {}'.format(username, network, channel),
+                            r'^Channel .* is deleted ')
+        self._admin_action(irc, msg, action)
+
+    delchan = wrap(delchan, ['something', 'something', 'something'])
+
+    def reconnect(self, irc, msg, args, username, network):
+        """<username> <network>
+
+        Reconnect a user's network to IRC. Admin only.
+        """
+        def action():
+            self._check(username=username, network=network)
+            return self._cp('Reconnect {} {}'.format(username, network),
+                            r'^Queued network ')
+        self._admin_action(irc, msg, action)
+
+    reconnect = wrap(reconnect, ['something', 'something'])
+
+    def setvhost(self, irc, msg, args, username, slot):
+        """<username> <slot>
+
+        Move an account to another free vhost slot. Admin only.
+        """
+        self._admin_action(irc, msg, lambda: self._set_vhost(username, slot))
+
+    setvhost = wrap(setvhost, ['something', 'positiveInt'])
 
 
 Class = ZNCManager
