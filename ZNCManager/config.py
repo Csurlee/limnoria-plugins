@@ -29,6 +29,10 @@ conf.registerGlobalValue(ZNCManager, 'controlpanelPrefix',
     registry.String('*', """Prefix used by ZNC module names (e.g. * gives
     *controlpanel)."""))
 
+conf.registerGlobalValue(ZNCManager, 'zncNetwork',
+    registry.String('', """Name of the bot network that connects through ZNC
+    (as a ZNC admin). All ZNC commands are sent there."""))
+
 conf.registerGlobalValue(ZNCManager, 'inactiveDays',
     registry.PositiveInteger(30, """Days of inactivity before an account is
     automatically removed."""))
