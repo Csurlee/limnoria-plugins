@@ -72,7 +72,9 @@ class ZNCWatch(callbacks.Plugin):
         event = events.parse(line)
         if event is None:
             return
-        message = events.format_event(event, self.registryValue("ignoreLogins"))
+        message = events.format_event(
+            event, self.registryValue("ignoreLogins"),
+            self.registryValue("ignoreFailedLogins"))
         if message:
             self._pending.extend(self._throttle.filter(message))
 

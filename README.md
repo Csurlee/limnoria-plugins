@@ -200,5 +200,13 @@ config plugins.ZNCWatch.channel #yourchannel
 config plugins.ZNCWatch.ignoreLogins botuser@192.0.2.1
 ```
 
+Failed logins are always announced, except entries in `ignoreFailedLogins` (`user@ip`, wildcards
+allowed). Use it only for something you run yourself that probes ZNC, such as a nightly vulnerability
+scan, and keep each entry as narrow as possible:
+
+```
+config plugins.ZNCWatch.ignoreFailedLogins admin@192.0.2.1 maint@192.0.2.1
+```
+
 Everyone in that channel sees usernames and IP addresses. Repeated messages are said once per
 minute, and at most 10 lines per minute are sent.

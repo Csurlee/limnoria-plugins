@@ -26,7 +26,12 @@ def parse(line):
     return event if isinstance(event, dict) else None
 
 
-def format_event(event, ignore_logins=()):
+def _matches(user, ip, patterns):
+    who = "%s@%s" % (user, ip)
+    return any(fnmatch.fnmatchcase(who.lower(), p.lower()) for p in patterns)
+
+
+def format_event(event, ignore_logins=(), ignore_failed=()):
     """The message for one event, or None to stay quiet."""
     kind = event.get("event")
     user = clean(event.get("user", ""))
@@ -40,6 +45,8 @@ def format_event(event, ignore_logins=()):
             return None
         return "[znc] %s connected to ZNC%s from %s" % (user, where, ip)
     if kind == "failed_login":
+        if _matches(user, ip, ignore_failed):
+            return None
         return "[znc] WARNING: failed login for '%s' from %s" % (user, ip)
     if kind == "irc_connected":
         return "[znc] %s is connected to %s" % (user, network or "IRC")
