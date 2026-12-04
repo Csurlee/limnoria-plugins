@@ -20,7 +20,14 @@ conf.registerGlobalValue(ZNCWatch, 'channel',
 conf.registerGlobalValue(ZNCWatch, 'ignoreLogins',
     registry.SpaceSeparatedListOfStrings([], """user@ip patterns (wildcards
     allowed) whose successful logins are not announced, such as the bot's
-    own. Failed logins are always announced."""))
+    own. Failed logins are always announced unless they match
+    ignoreFailedLogins."""))
+
+conf.registerGlobalValue(ZNCWatch, 'ignoreFailedLogins',
+    registry.SpaceSeparatedListOfStrings([], """user@ip patterns (wildcards
+    allowed) whose failed logins are not announced, such as a vulnerability
+    scanner you run yourself. Keep each entry as narrow as possible: any
+    failed login that matches nothing here is still announced."""))
 
 conf.registerGlobalValue(ZNCWatch, 'zncSystemUser',
     registry.String('znc', """System account ZNC runs as. Journal lines from

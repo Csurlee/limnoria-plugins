@@ -9,8 +9,20 @@ from . import events
 class ZNCWatchTestCase(PluginTestCase):
     plugins = ('ZNCWatch',)
 
-    def _message(self, ignore=(), **event):
-        return events.format_event(events.parse(json.dumps(event)), ignore)
+    def _message(self, ignore=(), ignore_failed=(), **event):
+        return events.format_event(events.parse(json.dumps(event)), ignore, ignore_failed)
+
+    def test_ignored_failed_login_is_quiet_only_for_that_user_and_ip(self):
+        ignore_failed = ["admin@192.0.2.1"]
+        self.assertIsNone(self._message(
+            ignore_failed=ignore_failed, event="failed_login", user="admin", ip="192.0.2.1"))
+        self.assertIsNotNone(self._message(
+            ignore_failed=ignore_failed, event="failed_login", user="admin", ip="192.0.2.9"))
+        self.assertIsNotNone(self._message(
+            ignore_failed=ignore_failed, event="failed_login", user="root", ip="192.0.2.1"))
+        # The login ignore list does not cover failures.
+        self.assertIsNotNone(self._message(
+            ["admin@192.0.2.1"], event="failed_login", user="admin", ip="192.0.2.1"))
 
     def test_login_shows_user_network_and_ip(self):
         self.assertEqual(
