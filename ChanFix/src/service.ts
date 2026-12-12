@@ -1,6 +1,6 @@
 // The protocol side: handshake, the ChanFix user, commands and fixes.
-import { Network, parse, lower } from "./state";
-import { Scores, opped } from "./scores";
+import { Network, parse, lower, type Channel } from "./state";
+import { Scores, OPS, opped } from "./scores";
 
 export type Identity = { name: string; sid: string; password: string; nick: string; description: string; channel?: string; cooldownSec?: number; helpChannel?: string };
 
@@ -10,6 +10,7 @@ export class Service {
   private queue = new Map<string, "auto" | "request">(); // opless channels, oldest first
   private told = new Set<string>(); // channels told that no regular is here
   private fixedAt = new Map<string, number>();
+  private clearedAt = new Map<string, number>();
   private uplink = ""; // the server we are linked to; only its EOS ends the burst
   readonly uid: string;
   constructor(private id: Identity, private scores: Scores, private write: (line: string) => void, private log: (l: string) => void = () => {}, private now: () => number = () => Date.now()) {
@@ -59,12 +60,12 @@ export class Service {
   command(from: string, text: string): void {
     const u = this.net.user(from);
     if (!u) return;
-    const [word, target] = text.trim().split(/\s+/);
-    if (lower(word ?? "") === "requestop" && target?.startsWith("#")) return this.notice(u.uid, this.requestOp(u.account, target));
+    const [word, target, option] = text.trim().split(/\s+/);
+    if (lower(word ?? "") === "requestop" && target?.startsWith("#")) return this.notice(u.uid, this.requestOp(u.account, target, lower(option ?? "") === "notify"));
     if (lower(word ?? "") === "canfix" && target?.startsWith("#")) return this.notice(u.uid, this.canFix(u.account, target));
-    if (!u.oper) return this.notice(u.uid, "Only IRC operators can use that. You can use: canfix #channel, requestop #channel");
+    if (!u.oper) return this.notice(u.uid, "Only IRC operators can use that. You can use: canfix #channel, requestop #channel [notify]");
     if (!["score", "fix"].includes(lower(word ?? "")) || !target?.startsWith("#"))
-      return this.notice(u.uid, "Commands: canfix #channel, requestop #channel, score #channel, fix #channel");
+      return this.notice(u.uid, "Commands: canfix #channel, requestop #channel [notify], score #channel, fix #channel");
     const c = this.net.channel(target);
     if (c?.modes.has("r")) return this.notice(u.uid, `${c.name} is registered: ChanServ looks after it.`);
     if (lower(word) === "score") {
@@ -88,7 +89,7 @@ export class Service {
   }
 
   /** A user asking for their channel back. Returns the answer to give. */
-  requestOp(account: string, target: string): string {
+  requestOp(account: string, target: string, notify = false): string {
     if (!this.synced) return "Sorry, chanfix cannot fix channels at the moment, please try again soon.";
     if (!account) return "You must be logged in to NickServ to use REQUESTOP.";
     const c = this.net.channel(target);
@@ -98,19 +99,66 @@ export class Service {
     const { top10, enough } = this.scores.standing(c.name, account);
     if (!top10) return `Sorry, you are not within the top 10 channel ops in ${c.name}.`;
     if (!enough) return `Your score for ${c.name} is not high enough to issue a fix.`;
-    if (opped(c)) return `Sorry, there is somebody currently opped on ${c.name}.`;
-    const key = lower(c.name), wait = this.wait(key), help = this.id.helpChannel ?? "#help";
+    const mine = this.scores.points(c.name, account), regulars = this.scores.canFix(c.name);
+    const guarded = [...c.members].some(([uid, status]) => {
+      const a = lower(this.net.users.get(uid)?.account ?? "");
+      return OPS.some(m => status.has(m)) && !!a && (regulars.includes(a) || this.scores.points(c.name, a) >= mine);
+    });
+    if (guarded) return `Sorry, there is somebody currently opped on ${c.name} with a high score.`;
+    const key = lower(c.name), help = this.id.helpChannel ?? "#help";
+    const wait = Math.max(this.wait(key), this.left(this.clearedAt.get(key)));
     if (wait) return `You must wait ${wait} seconds before ${c.name} can be fixed again with this command, or contact a help channel.`;
     if (this.queue.get(key) === "auto") return `The channel ${c.name} is being automatically fixed. You cannot issue another fix at the moment.`;
     if (this.queue.has(key)) return `The channel ${c.name} is already being fixed.`;
-    if (!this.scores.choose(this.net, c).length) return `The channel ${c.name} cannot be fixed, please contact ${help} for further information.`;
+    const changes = this.clearing(c);
+    if (changes.length && !this.scores.mayClear(c.name, account)) return `Your score for ${c.name} is not high enough to issue a fix.`;
+    const present = this.net.users;
+    const here = [...c.members.keys()].some(uid => regulars.includes(lower(present.get(uid)?.account ?? "")));
+    if (!here && !notify) return `None of the regular operators is in ${c.name}. Use requestop ${c.name} notify to call them, or contact ${help}.`;
+    if (key === lower(this.id.channel ?? "")) return `The channel ${c.name} cannot be fixed, please contact ${help} for further information.`;
+    if (changes.length) this.clearedAt.set(key, this.now());
+    this.clear(c, changes, account);
+    if (notify) this.notifyRegulars(c, regulars);
     this.queue.set(key, "request");
     return `Fixing ${c.name}, please wait.`;
   }
 
+  /** Ops, the modes that keep people out or silent, and bans. */
+  private clearing(c: Channel): { mode: string; param?: string }[] {
+    const changes: { mode: string; param?: string }[] = [];
+    for (const [uid, status] of c.members) for (const mode of [...OPS, "h"]) if (status.has(mode)) changes.push({ mode, param: uid });
+    for (const mode of "iklmMRzL") if (c.modes.has(mode)) changes.push(mode === "k" ? { mode, param: "*" } : { mode });
+    for (const mask of c.bans) changes.push({ mode: "b", param: mask });
+    return changes;
+  }
+
+  private clear(c: Channel, changes: { mode: string; param?: string }[], account: string): void {
+    if (!changes.length) return;
+    for (let i = 0; i < changes.length; i += 6) {
+      const part = changes.slice(i, i + 6), params = part.flatMap(x => x.param ? [x.param] : []);
+      this.write([`:${this.id.sid} MODE ${c.name} -${part.map(x => x.mode).join("")}`, ...params, "0"].join(" "));
+    }
+    for (const status of c.members.values()) for (const mode of [...OPS, "h"]) status.delete(mode);
+    for (const { mode } of changes) c.modes.delete(mode);
+    c.bans.clear();
+    this.say(c.name, `Removing ops, restrictive modes and bans for a fix requested by ${account}.`);
+    this.log(`cleared ${c.name} for ${account}`);
+    if (this.id.channel) this.write(`:${this.uid} PRIVMSG ${this.id.channel} :Cleared ${c.name}: requested by ${account}`);
+  }
+
+  /** Call the top scorers who are online but not in the channel. */
+  private notifyRegulars(c: Channel, regulars: string[]): void {
+    for (const u of this.net.users.values())
+      if (u.account && regulars.includes(lower(u.account)) && !c.members.has(u.uid))
+        this.notice(u.uid, `${c.name} channel modes have been removed to allow you to return. Please return so that I can op you during the channel fixing process.`);
+  }
+
   /** Seconds left before this channel may be fixed again. */
   wait(name: string): number {
-    const at = this.fixedAt.get(lower(name));
+    return this.left(this.fixedAt.get(lower(name)));
+  }
+
+  private left(at: number | undefined): number {
     return at === undefined ? 0 : Math.max(0, Math.ceil((at + (this.id.cooldownSec ?? 300) * 1000 - this.now()) / 1000));
   }
 

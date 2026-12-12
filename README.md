@@ -322,4 +322,4 @@ minute, and at most 10 lines per minute are sent.
 ## ChanFix
 
 Not a Limnoria plugin: a small standalone service for UnrealIRCd 6 (needs Bun) that gives an
-unregistered channel its regular ops back when it has none. See [ChanFix/README.md](ChanFix/README.md).
+unregistered channel its regular ops back, with `requestop` and `canfix` commands. See [ChanFix/README.md](ChanFix/README.md).

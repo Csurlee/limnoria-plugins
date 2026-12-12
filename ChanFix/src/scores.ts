@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite";
 import { type Channel, type Network, lower } from "./state";
 
-export type Rules = { minUsers: number; expireDays: number; minScore: number; topShare: number; maxOps: number; maxScore: number };
-export const DEFAULTS: Rules = { minUsers: 4, expireDays: 14, minScore: 6, topShare: 0.3, maxOps: 5, maxScore: 4032 };
-const OPS = ["q", "a", "o"];
+export type Rules = { minUsers: number; expireDays: number; minScore: number; topShare: number; maxOps: number; maxScore: number; clearScore: number };
+export const DEFAULTS: Rules = { minUsers: 4, expireDays: 14, minScore: 6, topShare: 0.3, maxOps: 5, maxScore: 4032, clearScore: 36 };
+export const OPS = ["q", "a", "o"];
 
 export const opped = (c: Channel) => [...c.members.values()].some(s => OPS.some(m => s.has(m)));
 
@@ -49,6 +49,15 @@ export class Scores {
   canFix(channel: string): string[] {
     const all = this.top(channel, 10);
     return all.filter(s => s.points >= this.floor(all)).map(s => s.account);
+  }
+
+  points(channel: string, account: string): number {
+    return this.top(channel, 1000).find(s => s.account === lower(account))?.points ?? 0;
+  }
+
+  /** May this account have ops, modes and bans removed here? */
+  mayClear(channel: string, account: string): boolean {
+    return this.points(channel, account) >= this.rules.clearScore;
   }
 
   /** Where an account stands in a channel: in the top ten, and with enough of a score. */

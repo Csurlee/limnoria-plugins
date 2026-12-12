@@ -1,6 +1,6 @@
 // What the network looks like, built from UnrealIRCd server-to-server lines.
 export type User = { uid: string; nick: string; account: string; oper: boolean };
-export type Channel = { name: string; ts: number; modes: Set<string>; members: Map<string, Set<string>> }; // uid -> status modes
+export type Channel = { name: string; ts: number; modes: Set<string>; bans: Set<string>; members: Map<string, Set<string>> }; // uid -> status modes
 
 const PREFIX: Record<string, string> = { "*": "q", "~": "a", "@": "o", "%": "h", "+": "v" };
 const STATUS = new Set(["q", "a", "o", "h", "v"]);
@@ -29,7 +29,7 @@ export class Network {
 
   private make(name: string): Channel {
     let c = this.channels.get(lower(name));
-    if (!c) this.channels.set(lower(name), (c = { name, ts: Math.floor(Date.now() / 1000), modes: new Set(), members: new Map() }));
+    if (!c) this.channels.set(lower(name), (c = { name, ts: Math.floor(Date.now() / 1000), modes: new Set(), bans: new Set(), members: new Map() }));
     return c;
   }
   private leave(uid: string, name: string) {
@@ -64,7 +64,9 @@ export class Network {
         if (set) add ? set.add(m) : set.delete(m);
       } else {
         // modes with a parameter consume it, so status params stay aligned
-        if ("beI".includes(m) || "kLf".includes(m) || (add && "lHBF".includes(m)) || m === "j") i++;
+        if (m === "b") { const mask = params[i++]; if (mask) add ? c.bans.add(mask) : c.bans.delete(mask); continue; }
+        if ("eI".includes(m)) { i++; continue; }
+        if (m === "k" || (add && "lLfHBF".includes(m)) || m === "j") i++;
         add ? c.modes.add(m) : c.modes.delete(m);
       }
     }
@@ -114,8 +116,9 @@ export class Network {
         c.ts = Number(ts);
         if (rest.length) this.cmodes(c, rest[0], rest.slice(1));
         for (let item of list.split(" ").filter(Boolean)) {
-          if (/^(<[^>]*>)?[&"']/.test(item)) continue; // ban, except, invex entries
           item = item.replace(/^<[^>]*>/, "");
+          if (item[0] === "&") { c.bans.add(item.slice(1)); continue; }
+          if (item[0] === '"' || item[0] === "'") continue; // except and invex entries
           const status = new Set<string>();
           while (PREFIX[item[0]]) { status.add(PREFIX[item[0]]); item = item.slice(1); }
           if (this.users.has(item)) c.members.set(item, status);

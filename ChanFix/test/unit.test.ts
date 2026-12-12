@@ -213,6 +213,44 @@ test("canfix lists who may request a fix", () => {
   expect(ask(1)).toContain("#a is a registered channel.");
 });
 
+test("requestop removes ops, modes and bans, and notify calls the regulars", () => {
+  const rules = { ...RULES, clearScore: 3 };
+  const build = (scored: number) => {
+    const x = setup("+ntikml secret 9", `&*!*@bad &x!*@* @${uid(1)} ${uid(2)} ${uid(3)} ${uid(4)}`, rules);
+    for (let i = 0; i < scored; i++) x.s.score();
+    x.s.line(`:001 MODE #a -o u1`); x.s.line(`:001 MODE #a +o u3`); // a logged-out stranger holds op
+    const ask = (n: number, extra = "") => { x.sent.length = 0; x.s.line(`:${uid(n)} PRIVMSG ${x.s.uid} :requestop #a${extra}`); return x.sent.join("\n"); };
+    return { ...x, ask };
+  };
+  const low = build(2);
+  expect(low.ask(1)).toContain("not high enough");
+  expect(modes(low.sent)).toEqual([]);
+
+  const ok = build(3);
+  ok.ask(1);
+  expect(modes(ok.sent)).toEqual([`:0CF MODE #a -oiklmb ${uid(3)} * *!*@bad 0`, `:0CF MODE #a -b x!*@* 0`]);
+  expect(ok.sent.join("\n")).toContain("requested by alice");
+  expect(ok.sent.at(-1)).toContain("Fixing #a, please wait.");
+  expect(ok.s.net.channel("#a")!.bans.size).toBe(0);
+  ok.sent.length = 0; ok.s.scan(); ok.s.step();
+  expect(modes(ok.sent)).toEqual([`:0CF MODE #a +o ${uid(1)} 0`]);
+
+  const away = build(3);
+  away.s.line(`:${uid(1)} PART #a`);
+  expect(away.ask(1)).toContain("requestop #a notify");
+  expect(modes(away.sent)).toEqual([]);
+  const called = away.ask(1, " notify");
+  expect(called).toContain(`NOTICE ${uid(1)} :#a channel modes have been removed to allow you to return.`);
+  expect(modes(away.sent).length).toBe(2);
+  expect(away.ask(1, " notify")).toContain("You must wait");
+
+  const held = build(3);
+  held.s.line(`:001 MODE #a +o u1`);
+  held.s.line(user(5, "alice"));
+  expect(held.ask(5, " notify")).toContain("opped on #a with a high score");
+  expect(modes(held.sent)).toEqual([]);
+});
+
 test("reconnects after the link drops and starts from a clean state", async () => {
   const seen: string[] = [];
   let links = 0;
