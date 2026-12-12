@@ -7,6 +7,114 @@ A small collection of standalone [Limnoria](https://github.com/progval/Limnoria)
 | [ZNCManager](#zncmanager) | Self-service ZNC bouncer account requests/provisioning over IRC |
 | [GitHubWatch](#githubwatch) | Polls GitHub repos and announces new pushes/issues/PRs to a channel |
 | [ZNCWatch](#zncwatch) | Announces ZNC logins, failed logins and IRC connections to a channel |
+| [OperGuard](#operguard) | Network bans, spam detection and proxy checks for a bot with IRC operator status (UnrealIRCd) |
+
+---
+
+## OperGuard
+
+For a network where your bot is an IRC operator. It gives IRC operators network ban commands with a
+searchable history, detects spam and clones and answers with a network ban (GZLINE), lets the bot be
+invited to channels, and can scan new connections for open proxies. Ideas come from
+[ozone](https://github.com/Libera-Chat/ozone), [ChanTracker](https://github.com/ncoevoet/ChanTracker)
+and [HOPM](https://github.com/ircd-hybrid/hopm); the code is its own.
+
+### Requirements
+
+- Limnoria (tested with 2026.10.04) on Python 3.11 or newer. No extra Python packages.
+- **UnrealIRCd 6** (tested on 6.2.8 only). The raw commands and numerics are UnrealIRCd's.
+- The bot must be an **IRC operator** allowed to GZLINE, SHUN, KILL and SAMODE. You need access to the
+  server configuration for that.
+- For the proxy check: outgoing TCP from the bot's host to the scanned ports, and your users' consent
+  to being port-scanned.
+
+An example for `unrealircd.conf`, logging the bot in by its TLS client certificate:
+
+```
+operclass botguard { parent globop; permissions { sacmd; } }
+
+oper mybot {
+    auto-login yes;
+    class opers;
+    operclass botguard;
+    mask { certfp "<SHA-256 fingerprint of the bot's certificate>"; }
+}
+```
+
+`sacmd` allows all SA commands. A password oper block works too, if the bot sends `OPER` on connect.
+
+### Installation
+
+```bash
+cp -r OperGuard /path/to/limnoria/plugins/
+```
+
+```
+load OperGuard
+config plugins.OperGuard.exempt 127.0.0.0/8 <your own and web chat gateway addresses>
+config plugins.OperGuard.operChannel #opers
+config plugins.OperGuard.networks <network name>
+```
+
+Set `exempt` first: an automatic ban on a gateway address cuts off everyone behind it. The bot does
+nothing on a network that is not listed in `networks`.
+
+### Commands
+
+For IRC operators only, except `unkline`. `list OperGuard` and `help <command>` explain them in IRC.
+
+| Command | Does |
+|---|---|
+| `operban <nick> [time] [reason]` | GZLINE on the nick's IP |
+| `opershun <nick> [time] [reason]` | SHUN |
+| `operkill <nick> [reason]` | KILL |
+| `operunban <ip or nick>`, `unoperban`, `unopershun <ip>` | undo |
+| `operlist`, `opersearch <text>`, `opershow <id>` | active bans and history |
+| `opernote <id> <text>`, `operexpire <id> <time>`, `operlift <id>` | manage one entry |
+| `unkline <nick>` | a channel op lifts an automatic ban set from their channel |
+
+Replies that show an IP go to the oper channel if asked there, otherwise privately.
+
+### Spam detection
+
+Off by default. Turn on `watch`, then give each detector a permit (`-1` is off; one more than the
+permit is banned). For all channels use `config`, for one channel `config channel #chan`:
+
+```
+config plugins.OperGuard.watch True
+config channel #opers plugins.OperGuard.watch False
+config plugins.OperGuard.floodPermit 5
+config plugins.OperGuard.repeatPermit 3
+config plugins.OperGuard.autoBanDuration 10m
+```
+
+Detectors: `flood`, `slowFlood`, `repeat`, `slowRepeat`, `massRepeat`, `spread`, `caps`,
+`highlight`, `ctcp`, `notice`, `cycle`, `nickChange`, `joinSayLeave`, `similarNick`, `similarHost`,
+`similarName`, `lethal` (with `lethalPatterns`), plus `clonePermit` and `defencePermit`. Each
+`<name>Permit` has a matching `<name>Seconds` window.
+
+Never judged: IRC operators, services, the bot, exempt IPs, channel ops and above, and by default
+registered and voiced users. Start with long windows or short bans and watch the oper channel.
+
+`autoBan True` also turns a kick by this bot into a GZLINE when the kick reason starts with one of
+`autoBanReasons`, so it can back up another anti-spam plugin.
+
+### Invites
+
+With `acceptInvites True`, anyone can `/invite` the bot. It joins, reports to the oper channel, does
+not op itself there, and leaves for good when kicked. Detectors apply there if `watch` is on globally.
+
+### Proxy check
+
+```
+config plugins.OperGuard.proxyCheck True
+```
+
+Then make the bot rejoin the oper channel (or restart it) so it subscribes to the server's connect
+notices. It tries `proxyPorts` (1080 3128 8080 8118 23) on each new public IP, at most once an hour
+per address, and reports hits to the oper channel. **It never bans**: an open port is not proof of a
+proxy. Private and `exempt` addresses are not scanned. The port scan is covered by unit tests; it has
+not yet been run against public addresses on a live network.
 
 ---
 
