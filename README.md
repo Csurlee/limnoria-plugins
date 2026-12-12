@@ -318,3 +318,8 @@ config plugins.ZNCWatch.ignoreFailedLogins admin@192.0.2.1 maint@192.0.2.1
 
 Everyone in that channel sees usernames and IP addresses. Repeated messages are said once per
 minute, and at most 10 lines per minute are sent.
+
+## ChanFix
+
+Not a Limnoria plugin: a small standalone service for UnrealIRCd 6 (needs Bun) that gives an
+unregistered channel its regular ops back when it has none. See [ChanFix/README.md](ChanFix/README.md).

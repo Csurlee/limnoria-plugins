@@ -1,0 +1,6 @@
+{
+  "uplink": { "host": "127.0.0.1", "port": 7000 },
+  "service": { "name": "chanfix.example.net", "sid": "0CF", "password": "<link password>", "channel": "#opers", "cooldownSec": 300, "helpChannel": "#help" },
+  "database": "chanfix.db",
+  "rules": { "minUsers": 4, "expireDays": 14, "minScore": 6, "topShare": 0.3, "maxOps": 5 }
+}
