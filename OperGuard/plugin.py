@@ -1,0 +1,921 @@
+"""All raw GLINE/GZLINE/KILL/SHUN messages of this bot are built here."""
+
+import ipaddress
+import re
+import socket
+import time
+
+from supybot import callbacks, conf, ircdb, ircmsgs, ircutils, log, world
+from supybot.commands import optional, wrap
+
+from . import detect, history
+
+DURATION = re.compile(r"^[1-9]\d{0,3}[mhdw]$")
+RANKS = "~&@%"  # owner, admin, op, halfop
+CONNECT = re.compile(
+    r"Client connecting: (\S+) \((\S+)@(\S+)\) \[([0-9A-Fa-f.:]+)\]")
+SCANS_AT_ONCE = 10
+
+
+class OperGuard(callbacks.Plugin):
+    """Network bans for IRC operators: operban, unoperban, operunban, operkill,
+    opershun and unopershun, their history (operlist, opersearch, opershow,
+    opernote, operexpire, operlift), spam and clone detection in watched
+    channels, and login of listed bot accounts by their services account."""
+
+    threaded = False
+
+    def __init__(self, irc):
+        super().__init__(irc)
+        self._now = time.time
+        self._whois = {}  # (network, nick) -> {"data": {...}, "waiting": [fn]}
+        self._recent = {}  # (network, ip) -> time of the last automatic ban
+        self._history = history.History(
+            conf.supybot.directories.data.dirize("OperGuard.db"))
+        self._clones = {}  # (network, channel, nick) -> IP
+        self._authed = {}  # (network, hostmask) -> bot account logged in by us
+        self._windows = detect.Windows()
+        self._present = {}  # (network, channel, nick) -> [join time, spoke]
+        self._pending = {}  # (network, nick) -> when we began to punish it
+        self._incident = {}  # (network, channel, nick) -> time
+        self._defence = {}  # (network, channel) -> until
+        self._scanned = {}  # (network, ip) -> time of the last proxy check
+        self._scanning = 0
+
+    def _active(self, irc):
+        return irc.network in self.registryValue("networks")
+
+    # --- WHOIS, the only source of "is an oper" and of a real IP ---
+
+    def _lookup(self, irc, nick, callback):
+        key = (irc.network, ircutils.toLower(nick))
+        entry = self._whois.get(key)
+        if entry is None or self._now() - entry["at"] > 20:
+            entry = self._whois[key] = {"data": {}, "waiting": [], "at": self._now()}
+            irc.queueMsg(ircmsgs.whois(nick, nick))
+        entry["waiting"].append(callback)
+
+    def _entry(self, irc, msg):
+        return self._whois.get((irc.network, ircutils.toLower(msg.args[1])))
+
+    def do307(self, irc, msg):  # registered nick
+        entry = self._entry(irc, msg)
+        if entry:
+            entry["data"]["registered"] = True
+
+    do330 = do307  # logged in as
+
+    def do311(self, irc, msg):
+        entry = self._entry(irc, msg)
+        if entry:
+            entry["data"].update(nick=msg.args[1], user=msg.args[2], host=msg.args[3])
+
+    def do313(self, irc, msg):
+        entry = self._entry(irc, msg)
+        if entry:
+            entry["data"]["oper"] = True
+
+    def do319(self, irc, msg):
+        entry = self._entry(irc, msg)
+        if entry:
+            entry["data"].setdefault("channels", []).extend(msg.args[-1].split())
+
+    def do378(self, irc, msg):
+        entry = self._entry(irc, msg)
+        if entry:
+            entry["data"]["ip"] = msg.args[-1].split()[-1]
+
+    def do318(self, irc, msg):
+        entry = self._whois.pop((irc.network, ircutils.toLower(msg.args[1])), None)
+        if entry:
+            for callback in entry["waiting"]:
+                try:
+                    callback(entry["data"])
+                except Exception:
+                    log.exception("OperGuard: after WHOIS of %s", msg.args[1])
+
+    # A nick that is not online: 401, or 402 (the nick is read as a server
+    # name), and no 318 need follow.
+    do401 = do402 = do318
+
+    # --- guards ---
+
+    def _refusal(self, irc, target):
+        """Why this WHOIS result must not be acted on, or None."""
+        if not target.get("host"):
+            return "no such nick"
+        if target.get("oper"):
+            return "that is an IRC operator or a service"
+        if ircutils.strEqual(target["nick"], irc.nick):
+            return "that is me"
+        try:
+            address = ipaddress.ip_address(target.get("ip", ""))
+        except ValueError:
+            return "I cannot see that user's IP address (am I opered?)"
+        for item in self.registryValue("exempt"):
+            if address in ipaddress.ip_network(item, strict=False):
+                return "%s is on the exempt list" % address
+        return None
+
+    def _channel_prefix(self, target, channel):
+        for item in target.get("channels", []):
+            name = item.lstrip("~&@%+!?*^")
+            if ircutils.strEqual(name, channel):
+                return item[:len(item) - len(name)]
+        return ""
+
+    # --- sending ---
+
+    def _say(self, irc, to, text):
+        irc.queueMsg(ircmsgs.privmsg(to, text))
+
+    def _report(self, irc, text):
+        channel = self.registryValue("operChannel")
+        if channel:
+            self._say(irc, channel, text)
+
+    def _send(self, irc, command, *args):
+        log.info("OperGuard: %s %s", command, " ".join(args))
+        irc.queueMsg(ircmsgs.IrcMsg(command=command, args=args))
+
+    def _swept(self):
+        self._history.sweep(self._now(), self.registryValue("historyKeepDays"))
+        return self._history
+
+    def _record(self, irc, kind, mask, nick, channel, by, reason, lasts):
+        now = self._now()
+        self._history.add(irc.network, kind, mask, nick, channel, by, reason,
+                          None if lasts is None else now + lasts, now)
+        self._swept()
+
+    def _set_ban(self, irc, command, nick, ip, duration, reason, channel, by):
+        mask = "*@%s" % ip
+        self._send(irc, command, mask, duration, reason)
+        self._record(irc, command, mask, nick, channel, by, reason,
+                     history.seconds(duration))
+
+    def _lift_ban(self, irc, command, mask, by):
+        self._send(irc, command, "-" + mask)
+        self._history.lift(irc.network, command, mask, by, self._now())
+        self._swept()
+
+    # --- the one automatic action ---
+
+    def _punish(self, irc, nick, channel, why, detector=False):
+        """GZLINE nick's IP if the guards allow, once per IP per 60 s."""
+        pending = (irc.network, ircutils.toLower(nick))
+        if self._now() - self._pending.get(pending, 0) < 20:
+            return  # already asking about this nick
+        self._pending[pending] = self._now()
+
+        def found(target):
+            self._pending.pop(pending, None)
+            self._act(irc, nick, target, channel, why, detector)
+
+        self._lookup(irc, nick, found)
+
+    def _act(self, irc, nick, target, channel, why, detector):
+        refusal = self._refusal(irc, target)
+        if not refusal and detector:
+            prefix = self._channel_prefix(target, channel)
+            if any(c in RANKS for c in prefix):
+                refusal = "channel operator"
+            elif "+" in prefix and self.registryValue("exemptVoiced", channel, irc.network):
+                refusal = "voiced"
+            elif target.get("registered") and self.registryValue(
+                    "exemptRegistered", channel, irc.network):
+                refusal = "logged in to services"
+        if refusal:
+            log.info("OperGuard: no network ban for %s: %s", nick, refusal)
+            return
+        ip = target["ip"]
+        key = (irc.network, ip)
+        if self._now() - self._recent.get(key, 0) < 60:
+            return
+        self._recent[key] = self._now()
+        duration = self.registryValue("autoBanDuration")
+        self._set_ban(irc, "GZLINE", target["nick"], ip, duration,
+                      "%s in %s" % (why, channel), channel, why)
+        self._report(irc, "GZLINE *@%s for %s: %s!%s@%s, %s in %s" % (
+            ip, duration, target["nick"], target["user"], target["host"],
+            why, channel))
+
+    # --- commands ---
+
+    def _as_oper(self, irc, msg, action):
+        """Run action(reply) only if the caller is an IRC operator now.
+
+        reply(text, private=True) is for text that holds an IP address: it
+        goes to the oper channel if asked there, else to the caller alone."""
+        if not self._active(irc):
+            return
+        to = msg.args[0] if irc.isChannel(msg.args[0]) else msg.nick
+        caller = msg.prefix
+        in_oper_channel = ircutils.strEqual(to, self.registryValue("operChannel"))
+
+        def reply(text, private=False):
+            where = msg.nick if private and not in_oper_channel else to
+            self._say(irc, where, "%s: %s" % (msg.nick, text))
+
+        def checked(who):
+            same = who.get("host") and caller.split("!", 1)[-1] == "%s@%s" % (
+                who["user"], who["host"])
+            if not (same and who.get("oper")):
+                reply("only IRC operators can use this.")
+                return
+            action(reply)
+
+        self._lookup(irc, msg.nick, checked)
+
+    def _split(self, text, default):
+        words = (text or "").split()
+        if words and DURATION.match(words[0]):
+            return words[0], " ".join(words[1:])
+        return default, " ".join(words)
+
+    def _ban(self, irc, msg, command, nick, text):
+        def action(reply):
+            duration, reason = self._split(text, "1h")
+            reason = "%s (by %s)" % (reason or "no reason given", msg.nick)
+
+            def found(target):
+                refusal = self._refusal(irc, target)
+                if refusal:
+                    reply("not done, %s." % refusal, private=True)
+                    return
+                self._set_ban(irc, command, target["nick"], target["ip"],
+                              duration, reason,
+                              msg.args[0] if irc.isChannel(msg.args[0]) else "",
+                              msg.nick)
+                reply("%s *@%s for %s sent." % (command, target["ip"], duration),
+                      private=True)
+
+            self._lookup(irc, nick, found)
+
+        self._as_oper(irc, msg, action)
+
+    def _remove(self, irc, msg, command, what):
+        def action(reply):
+            try:
+                masks = ["*@%s" % ipaddress.ip_address(what)]
+            except ValueError:
+                masks = []
+                if command == "GZLINE" and ircutils.isNick(what, strictRfc=False):
+                    masks = sorted({
+                        e["mask"] for e in self._swept().active(irc.network)
+                        if e["type"] == command and ircutils.strEqual(e["nick"], what)})
+            if not masks:
+                reply("give a plain IP address%s." % (
+                    " or a nick I banned" if command == "GZLINE" else ""))
+                return
+            for mask in masks:
+                self._lift_ban(irc, command, mask, msg.nick)
+                reply("removal of %s %s sent." % (command, mask), private=True)
+
+        self._as_oper(irc, msg, action)
+
+    def operban(self, irc, msg, args, nick, text):
+        """<nick> [<duration like 30m, 2h, 7d>] [<reason>]
+
+        Bans the nick's IP from the whole network (GZLINE). IRC operators only.
+        """
+        self._ban(irc, msg, "GZLINE", nick, text)
+
+    operban = wrap(operban, ["somethingWithoutSpaces", optional("text")])
+
+    def opershun(self, irc, msg, args, nick, text):
+        """<nick> [<duration>] [<reason>]
+
+        Silences the nick's IP network-wide (SHUN). IRC operators only.
+        """
+        self._ban(irc, msg, "SHUN", nick, text)
+
+    opershun = wrap(opershun, ["somethingWithoutSpaces", optional("text")])
+
+    def unoperban(self, irc, msg, args, what):
+        """<ip|nick>
+
+        Removes a network ban: of an IP, or the one I set for a nick. IRC
+        operators only.
+        """
+        self._remove(irc, msg, "GZLINE", what)
+
+    unoperban = wrap(unoperban, ["somethingWithoutSpaces"])
+
+    def operunban(self, irc, msg, args, what):
+        """<nick|ip>
+
+        The same as unoperban. IRC operators only.
+        """
+        self._remove(irc, msg, "GZLINE", what)
+
+    operunban = wrap(operunban, ["somethingWithoutSpaces"])
+
+    def unopershun(self, irc, msg, args, ip):
+        """<ip>
+
+        Removes a shun. IRC operators only.
+        """
+        self._remove(irc, msg, "SHUN", ip)
+
+    unopershun = wrap(unopershun, ["somethingWithoutSpaces"])
+
+    def unkline(self, irc, msg, args, nick):
+        """<nick>
+
+        Lifts an automatic ban the bot set for a user of a channel you are op
+        in. Ask in private.
+        """
+        if not self._active(irc):
+            return
+        mine = [c for c, state in irc.state.channels.items() if msg.nick in state.ops]
+        found = [e for e in self._swept().active(irc.network)
+                 if e["type"] == "GZLINE" and ircutils.strEqual(e["nick"], nick)
+                 # automatic bans only: an operator's own ban stays
+                 and e["reason"] == "%s in %s" % (e["by"], e["channel"])
+                 and any(ircutils.strEqual(e["channel"], c) for c in mine)]
+        for entry in found:
+            self._lift_ban(irc, "GZLINE", entry["mask"], msg.nick)
+            self._report(irc, "%s lifted the ban on %s from %s" % (
+                msg.nick, nick, entry["channel"]))
+        self._say(irc, msg.nick, "ban on %s lifted." % nick if found else
+                  "I have no ban of %s from a channel you are op in." % nick)
+
+    unkline = wrap(unkline, ["somethingWithoutSpaces"])
+
+    def operkill(self, irc, msg, args, nick, reason):
+        """<nick> [<reason>]
+
+        Disconnects a user from the network (KILL). IRC operators only.
+        """
+        def action(reply):
+            def found(target):
+                refusal = self._refusal(irc, target)
+                if refusal:
+                    reply("not done, %s." % refusal, private=True)
+                    return
+                text = "%s (by %s)" % (reason or "no reason given", msg.nick)
+                self._send(irc, "KILL", target["nick"], text)
+                self._record(irc, "KILL", "*@%s" % target["ip"], target["nick"],
+                             msg.args[0] if irc.isChannel(msg.args[0]) else "",
+                             msg.nick, text, 0)
+                reply("KILL %s sent." % target["nick"])
+
+            self._lookup(irc, nick, found)
+
+        self._as_oper(irc, msg, action)
+
+    operkill = wrap(operkill, ["somethingWithoutSpaces", optional("text")])
+
+    # --- history ---
+
+    def _describe(self, entry):
+        if entry["lifted_at"] is not None:
+            state = "ended (%s)" % entry["lifted_by"]
+        elif entry["expires"] is None:
+            state = "permanent"
+        else:
+            state = "%d min left" % max(0, (entry["expires"] - self._now()) // 60)
+        return "#%d %s %s %s%s by %s, %s, %s: %s" % (
+            entry["id"], entry["type"], entry["mask"], entry["nick"],
+            " in %s" % entry["channel"] if entry["channel"] else "", entry["by"],
+            time.strftime("%Y-%m-%d %H:%M", time.gmtime(entry["time"])), state,
+            entry["reason"])
+
+    def _listing(self, reply, entries):
+        if not entries:
+            reply("nothing found.")
+        for entry in entries[:5]:
+            reply(self._describe(entry), private=True)
+        if len(entries) > 5:
+            reply("%d more; narrow it with opersearch." % (len(entries) - 5),
+                  private=True)
+
+    def _with_entry(self, irc, msg, ident, action):
+        def checked(reply):
+            entry = self._swept().get(irc.network, ident)
+            if entry is None:
+                reply("no entry #%d." % ident)
+                return
+            action(reply, entry)
+
+        self._as_oper(irc, msg, checked)
+
+    def operlist(self, irc, msg, args):
+        """takes no arguments
+
+        Lists the active bans and shuns, newest first. IRC operators only.
+        """
+        self._as_oper(irc, msg, lambda reply: self._listing(
+            reply, self._swept().active(irc.network)))
+
+    operlist = wrap(operlist)
+
+    def opersearch(self, irc, msg, args, text):
+        """<text>
+
+        Searches all entries by nick, mask or reason. IRC operators only.
+        """
+        self._as_oper(irc, msg, lambda reply: self._listing(
+            reply, self._swept().search(irc.network, text)))
+
+    opersearch = wrap(opersearch, ["text"])
+
+    def opershow(self, irc, msg, args, ident):
+        """<id>
+
+        Shows one entry and its notes. IRC operators only.
+        """
+        def action(reply, entry):
+            reply(self._describe(entry), private=True)
+            for note in self._history.notes(ident):
+                reply("note by %s: %s" % (note["by"], note["text"]), private=True)
+
+        self._with_entry(irc, msg, ident, action)
+
+    opershow = wrap(opershow, ["positiveInt"])
+
+    def opernote(self, irc, msg, args, ident, text):
+        """<id> <text>
+
+        Adds a note to an entry. IRC operators only.
+        """
+        def action(reply, entry):
+            self._history.note(ident, msg.nick, text, self._now())
+            reply("noted on #%d." % ident)
+
+        self._with_entry(irc, msg, ident, action)
+
+    opernote = wrap(opernote, ["positiveInt", "text"])
+
+    def operexpire(self, irc, msg, args, ident, duration):
+        """<id> <duration like 30m, 2h, 7d>
+
+        Lets an active ban or shun run that long from now. IRC operators only.
+        """
+        def action(reply, entry):
+            if entry["lifted_at"] is not None or entry["type"] == "KILL":
+                reply("#%d is not active." % ident)
+                return
+            if not DURATION.match(duration):
+                reply("give a duration like 30m, 2h or 7d.")
+                return
+            # removed first: adding over an existing line may not shorten it
+            self._send(irc, entry["type"], "-" + entry["mask"])
+            self._send(irc, entry["type"], entry["mask"], duration, entry["reason"])
+            self._history.set_expires(ident, self._now() + history.seconds(duration))
+            self._history.note(ident, msg.nick, "expiry set to %s from now" % duration,
+                               self._now())
+            reply("#%d now ends in %s." % (ident, duration))
+
+        self._with_entry(irc, msg, ident, action)
+
+    operexpire = wrap(operexpire, ["positiveInt", "somethingWithoutSpaces"])
+
+    def operlift(self, irc, msg, args, ident):
+        """<id>
+
+        Removes an active ban or shun. IRC operators only.
+        """
+        def action(reply, entry):
+            if entry["lifted_at"] is not None or entry["type"] == "KILL":
+                reply("#%d is not active." % ident)
+                return
+            self._lift_ban(irc, entry["type"], entry["mask"], msg.nick)
+            reply("removal of #%d sent." % ident)
+
+        self._with_entry(irc, msg, ident, action)
+
+    operlift = wrap(operlift, ["positiveInt"])
+
+    # --- bot accounts ---
+
+    def _bot_account(self, irc, account):
+        """The bot account listed for this services account, or None."""
+        if not account or account == "*":
+            return None
+        for item in self.registryValue("botAccounts"):
+            where, _, name = item.partition("=")
+            network, _, services = where.partition("/")
+            if network == irc.network and ircutils.strEqual(services, account):
+                return name or None
+        return None
+
+    def _logout(self, key):
+        name = self._authed.pop(key, None)
+        if name is None:
+            return
+        try:
+            user = ircdb.users.getUser(name)
+        except KeyError:
+            return
+        user.auth = [(when, mask) for when, mask in user.auth if mask != key[1]]
+        ircdb.users.invalidateCache(hostmask=key[1])
+        ircdb.users.setUser(user, flush=False)
+
+    def _login(self, irc, prefix, account):
+        """Log prefix in as the bot account its services account is listed
+        for, and out again when it no longer is. Creates no account and no
+        capability."""
+        key = (irc.network, prefix)
+        name = self._bot_account(irc, account)
+        if self._authed.get(key) != name:
+            self._logout(key)
+        if name is None:
+            return
+        try:
+            user = ircdb.users.getUser(name)
+        except KeyError:
+            log.warning("OperGuard: botAccounts names no such account: %s", name)
+            return
+        if user._checkCapability("owner"):
+            log.warning("OperGuard: %s is an owner, never logged in this way", name)
+            return
+        try:
+            ircdb.users.getUser(prefix)
+            return  # already known by hostmask or login
+        except KeyError:
+            pass
+        try:
+            user.addAuth(prefix)
+        except ValueError:
+            log.warning("OperGuard: %s is secure and %s is not its host", name, prefix)
+            return
+        ircdb.users.setUser(user, flush=False)
+        self._authed[key] = name
+
+    def inFilter(self, irc, msg):
+        # before the command is read, judged by this very line's account tag
+        if msg.command == "PRIVMSG" and ircutils.isUserHostmask(msg.prefix):
+            self._login(irc, msg.prefix, msg.server_tags.get("account"))
+        return msg
+
+    def doAccount(self, irc, msg):
+        key = (irc.network, msg.prefix)
+        if key in self._authed and self._bot_account(irc, msg.args[0]) != self._authed[key]:
+            self._logout(key)
+
+    def die(self):
+        for key in list(self._authed):
+            self._logout(key)
+        self._history.close()
+        super().die()
+
+    # --- detection ---
+
+    def _watched(self, irc, channel):
+        return (self._active(irc) and irc.isChannel(channel)
+                and self.registryValue("watch", channel, irc.network))
+
+    def _skipped(self, irc, msg, nick, channel, account=None):
+        """Cheap exemptions; opers, services and exempt IPs need the WHOIS."""
+        if ircutils.strEqual(nick, irc.nick):
+            return True
+        state = irc.state.channels.get(channel)
+        if state:
+            if nick in state.ops or nick in state.halfops:
+                return True
+            if nick in state.voices and self.registryValue(
+                    "exemptVoiced", channel, irc.network):
+                return True
+        if account is None:
+            account = msg.server_tags.get("account")
+        if account is None and msg.nick == nick:
+            account = irc.state.nicksToAccounts.get(nick)
+        if self._bot_account(irc, account):
+            return True
+        return bool(account and account != "*" and self.registryValue(
+            "exemptRegistered", channel, irc.network))
+
+    def _permit(self, irc, channel, name):
+        permit = self.registryValue(name + "Permit", channel, irc.network)
+        if permit > 0 and self._defence.get(
+                (irc.network, ircutils.toLower(channel)), 0) > self._now():
+            permit = max(0, permit - self.registryValue(
+                "defenceReduction", channel, irc.network))
+        return permit
+
+    def _count(self, irc, channel, name, key, value):
+        """Record value for a detector; (permit, values in the window), or
+        (-1, []) when the detector is off."""
+        permit = self._permit(irc, channel, name)
+        if permit < 0:
+            return -1, []
+        return permit, self._windows.add(
+            (name, irc.network, ircutils.toLower(channel), key), value, self._now(),
+            self.registryValue(name + "Seconds", channel, irc.network))
+
+    def _detected(self, irc, channel, name, key, nicks):
+        self._windows.reset((name, irc.network, ircutils.toLower(channel), key))
+        new = False
+        for nick in nicks:
+            mark = (irc.network, ircutils.toLower(channel), ircutils.toLower(nick))
+            if self._now() - self._incident.get(mark, 0) >= 60:
+                self._incident[mark] = self._now()
+                new = True
+            self._punish(irc, nick, channel, name, detector=True)
+        if new:
+            self._incident_in(irc, channel)
+
+    def _incident_in(self, irc, channel):
+        where = (irc.network, ircutils.toLower(channel))
+        permit = self.registryValue("defencePermit", channel, irc.network)
+        if permit < 0:
+            return
+        seen = self._windows.add(
+            ("defence",) + where, 1, self._now(),
+            self.registryValue("defenceSeconds", channel, irc.network))
+        if len(seen) > permit:
+            seconds = self.registryValue("defenceDuration", channel, irc.network)
+            if self._defence.get(where, 0) <= self._now():
+                self._report(irc, "defence mode in %s for %d s: permits lowered" % (
+                    channel, seconds))
+            self._defence[where] = self._now() + seconds
+
+    def _line(self, irc, msg, kind):
+        """kind: "text", "ctcp" or "notice"."""
+        if not ircutils.isUserHostmask(msg.prefix):
+            return
+        channel = msg.args[0].lstrip("~&@%+")
+        nick = msg.nick
+        if not self._watched(irc, channel):
+            return
+        seen = self._present.get(
+            (irc.network, ircutils.toLower(channel), ircutils.toLower(nick)))
+        if seen:
+            seen[1] = True
+        if self._skipped(irc, msg, nick, channel):
+            return
+        host = msg.prefix.split("!", 1)[1].lower()
+        raw = msg.args[1]
+        if ircmsgs.isAction(msg):
+            raw = ircmsgs.unAction(msg)
+        raw = ircutils.stripFormatting(raw)
+        text = " ".join(raw.lower().split())
+
+        def plain(name):
+            permit, seen = self._count(irc, channel, name, host, 1)
+            if permit >= 0 and len(seen) > permit:
+                self._detected(irc, channel, name, host, [nick])
+
+        def setting(name):
+            return self.registryValue(name, channel, irc.network)
+
+        if kind != "text":
+            plain(kind)
+            return
+        plain("flood")
+        plain("slowFlood")
+        if any(p and p.lower() in text for p in setting("lethalPatterns")):
+            plain("lethal")
+        if detect.is_caps(raw, setting("capsPercent"), setting("capsMinLength")):
+            plain("caps")
+        state = irc.state.channels.get(channel)
+        others = [u for u in state.users if not ircutils.strEqual(u, nick)] if state else []
+        if detect.mentions(raw, others) >= setting("highlightNicks"):
+            plain("highlight")
+
+        if len(text) < setting("repeatMinLength"):
+            return
+        percent = setting("repeatSimilarity")
+        for name in ("repeat", "slowRepeat"):
+            permit, seen = self._count(irc, channel, name, host, text)
+            if permit >= 0 and sum(
+                    detect.similar(text, old, percent) for old in seen) > permit:
+                self._detected(irc, channel, name, host, [nick])
+
+        permit, seen = self._count(irc, channel, "massRepeat", "", (nick, text))
+        if permit >= 0:
+            senders = {n for n, old in seen if detect.similar(text, old, percent)}
+            if len(senders) > permit:
+                self._detected(irc, channel, "massRepeat", "", sorted(senders))
+
+        # the same line in many channels: one window per user, not per channel
+        permit = self._permit(irc, channel, "spread")
+        if permit >= 0:
+            key = ("spread", irc.network, host)
+            seen = self._windows.add(
+                key, (ircutils.toLower(channel), text), self._now(),
+                setting("spreadSeconds"))
+            channels = {c for c, old in seen if detect.similar(text, old, percent)}
+            if len(channels) > permit:
+                self._windows.reset(key)
+                self._detected(irc, channel, "spread", host, [nick])
+
+    def doPrivmsg(self, irc, msg):
+        ctcp = msg.args[1].startswith("\x01") and not ircmsgs.isAction(msg)
+        self._line(irc, msg, "ctcp" if ctcp else "text")
+
+    def doNotice(self, irc, msg):
+        self._connect_notice(irc, msg)
+        self._line(irc, msg, "notice")
+
+    def _joined(self, irc, msg, channel):
+        """The join detectors, for someone else joining a watched channel."""
+        nick = msg.nick
+        where = (irc.network, ircutils.toLower(channel))
+        self._present[where + (ircutils.toLower(nick),)] = [self._now(), False]
+        account, name = None, ""
+        if len(msg.args) > 2:  # extended-join
+            account, name = msg.args[1], msg.args[2]
+        if self._skipped(irc, msg, nick, channel, account):
+            return
+        host = msg.prefix.split("!", 1)[1].lower()
+        self._count_clone(irc, nick, channel)
+
+        permit, seen = self._count(irc, channel, "cycle", host, 1)
+        if permit >= 0 and len(seen) > permit:
+            self._detected(irc, channel, "cycle", host, [nick])
+
+        percent = self.registryValue("joinSimilarity", channel, irc.network)
+        for detector, value, same in (
+                ("similarNick", nick.lower(),
+                 lambda a, b: detect.similar(a, b, percent)),
+                ("similarHost", host.split("@", 1)[1], lambda a, b: a == b),
+                ("similarName", name.lower(),
+                 lambda a, b: detect.similar(a, b, percent))):
+            if not value:
+                continue
+            permit, seen = self._count(irc, channel, detector, "", (nick, value))
+            if permit >= 0:
+                group = {n for n, old in seen if same(value, old)}
+                if len(group) > permit:
+                    self._detected(irc, channel, detector, "", sorted(group))
+
+    def _count_clone(self, irc, nick, channel):
+        """More than clonePermit users from one IP in the channel."""
+        if self._permit(irc, channel, "clone") < 0:
+            return
+        member = (irc.network, ircutils.toLower(channel), ircutils.toLower(nick))
+
+        def found(target):
+            state = irc.state.channels.get(channel)
+            if self._refusal(irc, target) or not state or nick not in state.users:
+                return  # exempt, an operator, unseen, or gone again
+            ip = target["ip"]
+            self._clones[member] = ip
+            here = sum(1 for key, other in self._clones.items()
+                       if key[:2] == member[:2] and other == ip)
+            permit = self._permit(irc, channel, "clone")
+            if 0 <= permit < here:
+                self._incident_in(irc, channel)
+                self._act(irc, nick, target, channel, "clones", True)
+
+        self._lookup(irc, nick, found)
+
+    def _gone(self, network, channel, nick):
+        key = (network, ircutils.toLower(channel), ircutils.toLower(nick))
+        self._clones.pop(key, None)
+        return self._present.pop(key, None)
+
+    def _left(self, irc, msg, nick, channel):
+        seen = self._gone(irc.network, channel, nick)
+        if not seen or not seen[1] or not self._watched(irc, channel):
+            return
+        if self._now() - seen[0] > self.registryValue(
+                "joinSayLeaveStay", channel, irc.network):
+            return
+        if self._skipped(irc, msg, nick, channel):
+            return
+        host = msg.prefix.split("!", 1)[1].lower()
+        permit, rounds = self._count(irc, channel, "joinSayLeave", host, 1)
+        if permit >= 0 and len(rounds) > permit:
+            self._detected(irc, channel, "joinSayLeave", host, [nick])
+
+    def doPart(self, irc, msg):
+        for channel in msg.args[0].split(","):
+            self._left(irc, msg, msg.nick, channel)
+
+    def doQuit(self, irc, msg):
+        self._logout((irc.network, msg.prefix))
+        for network, channel, nick in list(self._present):
+            if network == irc.network and nick == ircutils.toLower(msg.nick):
+                self._left(irc, msg, msg.nick, channel)
+
+    def doNick(self, irc, msg):
+        old, new = msg.nick, msg.args[0]
+        self._logout((irc.network, msg.prefix))
+        if not self._active(irc) or irc.nick in (old, new):
+            return
+        for network, channel, nick in list(self._present):
+            if network == irc.network and nick == ircutils.toLower(old):
+                self._present[(network, channel, ircutils.toLower(new))] = \
+                    self._present.pop((network, channel, nick))
+                ip = self._clones.pop((network, channel, nick), None)
+                if ip:
+                    self._clones[(network, channel, ircutils.toLower(new))] = ip
+        host = msg.prefix.split("!", 1)[1].lower()
+        for channel, state in list(irc.state.channels.items()):
+            if (new not in state.users or not self._watched(irc, channel)
+                    or self._skipped(irc, msg, new, channel)):
+                continue
+            permit, seen = self._count(irc, channel, "nickChange", host, 1)
+            if permit >= 0 and len(seen) > permit:
+                self._detected(irc, channel, "nickChange", host, [new])
+
+    # --- automatic actions ---
+
+    def doJoin(self, irc, msg):
+        channel = msg.args[0]
+        if not self._active(irc):
+            return
+        if ircutils.strEqual(msg.nick, irc.nick):
+            if (self.registryValue("proxyCheck")
+                    and ircutils.strEqual(channel, self.registryValue("operChannel"))):
+                # ask the server for its connect notices
+                irc.queueMsg(ircmsgs.IrcMsg(command="MODE",
+                                            args=(irc.nick, "+s", "+c")))
+            for members in (self._present, self._clones):  # stale after a rejoin
+                for key in list(members):
+                    if key[:2] == (irc.network, ircutils.toLower(channel)):
+                        del members[key]
+            if self.registryValue("selfOp", channel, irc.network):
+                irc.queueMsg(ircmsgs.IrcMsg(command="SAMODE",
+                                            args=(channel, "+o", irc.nick)))
+        elif self._watched(irc, channel):
+            self._joined(irc, msg, channel)
+
+    # --- open proxy check: report only, never bans ---
+
+    def _connect_notice(self, irc, msg):
+        # only the server itself: a user's prefix is nick!user@host
+        if "!" in msg.prefix or not (self._active(irc)
+                                     and self.registryValue("proxyCheck")):
+            return
+        found = CONNECT.search(ircutils.stripFormatting(msg.args[1]))
+        if not found:
+            return
+        nick, ip = found.group(1), found.group(4)
+        try:
+            address = ipaddress.ip_address(ip)
+        except ValueError:
+            return
+        exempt = any(address in ipaddress.ip_network(net, strict=False)
+                     for net in self.registryValue("exempt"))
+        if exempt or not address.is_global:
+            log.info("OperGuard: no proxy check of %s (%s): local or exempt", nick, ip)
+            return
+        key, now = (irc.network, ip), self._now()
+        if now - self._scanned.get(key, 0) < 3600 or self._scanning >= SCANS_AT_ONCE:
+            return
+        self._scanned[key] = now
+        self._scanning += 1
+        self._background(lambda: self._proxy_check(irc, nick, ip))
+
+    def _background(self, work):
+        world.SupyThread(target=work, name="OperGuard proxy check",
+                         daemon=True).start()
+
+    def _port_open(self, ip, port):
+        try:
+            with socket.create_connection((ip, port), timeout=2):
+                return True
+        except OSError:
+            return False
+
+    def _proxy_check(self, irc, nick, ip):
+        try:
+            ports = [int(p) for p in self.registryValue("proxyPorts")]
+            found = [str(p) for p in ports if self._port_open(ip, p)]
+            log.info("OperGuard: proxy check of %s (%s): open %s", nick, ip,
+                     ", ".join(found) or "none")
+            if found:
+                self._report(irc, "proxy check: %s (%s) has open port(s) %s. "
+                             "Not banned." % (nick, ip, ", ".join(found)))
+        finally:
+            self._scanning -= 1
+
+    def doInvite(self, irc, msg):
+
+        channel = msg.args[1]
+        if not (self._active(irc) and self.registryValue("acceptInvites")
+                and irc.isChannel(channel) and channel not in irc.state.channels
+                and not ircdb.checkIgnored(msg.prefix)):
+            return
+        self.setRegistryValue("selfOp", False, channel, irc.network)
+        # a kick means leave: no rejoin
+        if "Channel" in conf.supybot.plugins._children:
+            conf.supybot.plugins.Channel.alwaysRejoin.getSpecific(
+                irc.network, channel).setValue(False)
+        group = conf.supybot.networks.get(irc.network)
+        group.channels().add(channel)
+        irc.queueMsg(group.channels.join(channel))
+        self._report(irc, "joined %s, invited by %s" % (channel, msg.prefix))
+
+    def doKick(self, irc, msg):
+        if not self._active(irc):
+            return
+        channel, victim = msg.args[0], msg.args[1]
+        self._gone(irc.network, channel, victim)
+        if (ircutils.strEqual(victim, irc.nick)
+                and not self.registryValue("selfOp", channel, irc.network)):
+            # kicked from a channel I was invited to: forget it
+            conf.supybot.networks.get(irc.network).channels().discard(channel)
+        if not (self.registryValue("autoBan") and ircutils.strEqual(msg.nick, irc.nick)):
+            return
+        reason = msg.args[2] if len(msg.args) > 2 else ""
+        if reason.startswith(tuple(self.registryValue("autoBanReasons"))):
+            self._punish(irc, victim, channel, "Spam")
+
+
+Class = OperGuard
