@@ -11,7 +11,12 @@ export class Scores {
   private db: Database;
   constructor(path: string, private rules: Rules, private now: () => number = () => Date.now()) {
     this.db = new Database(path);
-    this.db.run("CREATE TABLE IF NOT EXISTS score (channel TEXT, account TEXT, points INTEGER, seen INTEGER, PRIMARY KEY (channel, account))");
+    this.db.run("CREATE TABLE IF NOT EXISTS score (channel TEXT, account TEXT, points INTEGER, seen INTEGER, first INTEGER, PRIMARY KEY (channel, account))");
+    // databases from before `first` was kept: the last time seen is the best we know
+    if (!this.db.query("PRAGMA table_info(score)").all().some((c: any) => c.name === "first")) {
+      this.db.run("ALTER TABLE score ADD COLUMN first INTEGER");
+      this.db.run("UPDATE score SET first = seen");
+    }
   }
 
   /** One point per logged-in op of each unregistered channel that is busy enough. */
@@ -25,8 +30,8 @@ export class Scores {
         if (account && OPS.some(m => status.has(m))) accounts.add(lower(account));
       }
       for (const account of accounts)
-        this.db.run(`INSERT INTO score VALUES (?, ?, 1, ?) ON CONFLICT (channel, account)
-          DO UPDATE SET points = MIN(points + 1, ?), seen = excluded.seen`, [lower(c.name), account, this.now(), this.rules.maxScore]);
+        this.db.run(`INSERT INTO score (channel, account, points, seen, first) VALUES (?, ?, 1, ?, ?) ON CONFLICT (channel, account)
+          DO UPDATE SET points = MIN(points + 1, ?), seen = excluded.seen`, [lower(c.name), account, this.now(), this.now(), this.rules.maxScore]);
     }
   }
 
@@ -49,6 +54,11 @@ export class Scores {
   canFix(channel: string): string[] {
     const all = this.top(channel, 10);
     return all.filter(s => s.points >= this.floor(all)).map(s => s.account);
+  }
+
+  /** When an account was first and last seen as op, in milliseconds. */
+  opTimes(channel: string, account: string): { first: number; last: number } {
+    return this.db.query("SELECT first, seen AS last FROM score WHERE channel = ? AND account = ?").get(lower(channel), lower(account)) as { first: number; last: number };
   }
 
   points(channel: string, account: string): number {

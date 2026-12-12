@@ -23,7 +23,7 @@ Send them with `/msg ChanFix <command>`.
 
 | Command | Who | What it does |
 |---|---|---|
-| `canfix #channel` | logged in | lists the accounts that may ask for a fix |
+| `canfix #channel` | logged in | lists the accounts that may ask for a fix, with when each was first and last op (UTC) |
 | `requestop #channel` | logged in | asks for a fix; see below |
 | `requestop #channel notify` | logged in | the same, and calls the regulars who are online but outside |
 | `score #channel` | IRC operators | shows the scores |

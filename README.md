@@ -1,6 +1,6 @@
 # Limnoria Plugins
 
-A small collection of standalone [Limnoria](https://github.com/progval/Limnoria) plugins. Each one lives in its own directory and has no dependency on the others — copy just the one you want into your bot's plugins folder.
+A small collection of standalone [Limnoria](https://github.com/progval/Limnoria) plugins. Each one lives in its own directory and has no dependency on the others — copy just the one you want into your bot's plugins folder. The exception is [ChanFix](#chanfix), a service that runs on its own.
 
 | Plugin | What it does |
 |---|---|
@@ -8,6 +8,7 @@ A small collection of standalone [Limnoria](https://github.com/progval/Limnoria)
 | [GitHubWatch](#githubwatch) | Polls GitHub repos and announces new pushes/issues/PRs to a channel |
 | [ZNCWatch](#zncwatch) | Announces ZNC logins, failed logins and IRC connections to a channel |
 | [OperGuard](#operguard) | Network bans, spam detection and proxy checks for a bot with IRC operator status (UnrealIRCd) |
+| [ChanFix](ChanFix/README.md) | Gives a channel its ops back when it has none (standalone service for UnrealIRCd, not a Limnoria plugin) |
 
 ---
 

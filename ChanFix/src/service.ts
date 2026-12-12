@@ -62,7 +62,7 @@ export class Service {
     if (!u) return;
     const [word, target, option] = text.trim().split(/\s+/);
     if (lower(word ?? "") === "requestop" && target?.startsWith("#")) return this.notice(u.uid, this.requestOp(u.account, target, lower(option ?? "") === "notify"));
-    if (lower(word ?? "") === "canfix" && target?.startsWith("#")) return this.notice(u.uid, this.canFix(u.account, target));
+    if (lower(word ?? "") === "canfix" && target?.startsWith("#")) return this.canFix(u.account, target).forEach(l => this.notice(u.uid, l));
     if (!u.oper) return this.notice(u.uid, "Only IRC operators can use that. You can use: canfix #channel, requestop #channel [notify]");
     if (!["score", "fix"].includes(lower(word ?? "")) || !target?.startsWith("#"))
       return this.notice(u.uid, "Commands: canfix #channel, requestop #channel [notify], score #channel, fix #channel");
@@ -80,12 +80,15 @@ export class Service {
   }
 
   /** Who could ask for this channel to be fixed. */
-  canFix(account: string, target: string): string {
-    if (!account) return "You must be logged in to NickServ to use CANFIX.";
-    if (this.net.channel(target)?.modes.has("r")) return `${target} is a registered channel.`;
-    if (!this.scores.top(target, 1).length) return `There are no scores in the database for ${target}.`;
+  canFix(account: string, target: string): string[] {
+    if (!account) return ["You must be logged in to NickServ to use CANFIX."];
+    if (this.net.channel(target)?.modes.has("r")) return [`${target} is a registered channel.`];
+    if (!this.scores.top(target, 1).length) return [`There are no scores in the database for ${target}.`];
     const who = this.scores.canFix(target);
-    return who.length ? `Can fix ${target}: ${who.join(", ")}` : `Nobody has a high enough score to fix ${target} yet.`;
+    if (!who.length) return [`Nobody has a high enough score to fix ${target} yet.`];
+    const stamp = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 19); // UTC
+    return [`Accounts who can issue fixes in channel ${target}:`, "Account -- Time first opped / Time last opped",
+      ...who.map(a => { const t = this.scores.opTimes(target, a); return `${a} -- ${stamp(t.first).slice(0, 10)} / ${stamp(t.last)}`; })];
   }
 
   /** A user asking for their channel back. Returns the answer to give. */

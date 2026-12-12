@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { Network } from "../src/state";
 import { DEFAULTS, Scores, opped } from "../src/scores";
 import { Service } from "../src/service";
@@ -207,7 +208,10 @@ test("canfix lists who may request a fix", () => {
   s.score();
   expect(ask(1)).toContain("Nobody has a high enough score");
   s.score();
-  expect(ask(2)).toContain("Can fix #a: alice");
+  expect(ask(2).split("\n").map(l => l.slice(l.indexOf(" :") + 2))).toEqual([
+    "Accounts who can issue fixes in channel #a:", "Account -- Time first opped / Time last opped",
+    "alice -- 1970-01-12 / 1970-01-12 13:46:40",
+  ]);
   expect(ask(3)).toContain("You must be logged in");
   s.line(`:001 MODE #a +r`);
   expect(ask(1)).toContain("#a is a registered channel.");
@@ -249,6 +253,17 @@ test("requestop removes ops, modes and bans, and notify calls the regulars", () 
   held.s.line(user(5, "alice"));
   expect(held.ask(5, " notify")).toContain("opped on #a with a high score");
   expect(modes(held.sent)).toEqual([]);
+});
+
+test("scores saved before first-opped times were kept survive", () => {
+  const path = `/tmp/chanfix-${crypto.randomUUID()}.db`, old = new Database(path);
+  old.run("CREATE TABLE score (channel TEXT, account TEXT, points INTEGER, seen INTEGER, PRIMARY KEY (channel, account))");
+  old.run("INSERT INTO score VALUES ('#a', 'alice', 9, 5000)"); old.close();
+  const scores = new Scores(path, RULES, () => 6000);
+  expect(scores.top("#a")).toEqual([{ account: "alice", points: 9 }]);
+  expect(scores.opTimes("#a", "alice")).toEqual({ first: 5000, last: 5000 });
+  const { s } = setup(); scores.round(s.net);
+  expect(scores.opTimes("#a", "alice")).toEqual({ first: 5000, last: 6000 });
 });
 
 test("reconnects after the link drops and starts from a clean state", async () => {
