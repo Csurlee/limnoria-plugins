@@ -10,6 +10,8 @@ and ops them again when the channel has none. Inspired by
 ## How it decides
 - Every 5 minutes, each NickServ account that is op in an unregistered channel with 4 or more users
   gets one point. People who are not logged in earn nothing.
+- A channel earns nothing until it has existed for 2 days (`minAgeDays`), so short-lived channels stay
+  out of the database. A channel that empties and is created again waits anew.
 - A score that is not refreshed for 14 days is dropped.
 - A **regular** has at least 6 points (30 minutes) and at least 30% of the channel's best score.
 - A channel with no op goes into a queue, and one channel is fixed every 2 seconds: up to 5 regulars

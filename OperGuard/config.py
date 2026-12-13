@@ -37,9 +37,41 @@ conf.registerGlobalValue(OperGuard, "botAccounts",
 conf.registerGlobalValue(OperGuard, "acceptInvites",
     registry.Boolean(False, """Join any channel anyone invites the bot to, on
     the listed networks, and report it to operChannel."""))
+conf.registerGlobalValue(OperGuard, "inviteRegisteredOnly",
+    registry.Boolean(False, """Accept an invite only to a channel registered
+    with services (mode +r)."""))
+conf.registerGlobalValue(OperGuard, "inviteMinUsers",
+    registry.NonNegativeInteger(0, """Fewest users a channel needs for an
+    invite to be accepted. 0: no minimum."""))
+conf.registerGlobalValue(OperGuard, "inviteDays",
+    registry.NonNegativeInteger(7, """A user who is not a bot admin may invite
+    me once in this many days. 0: no limit."""))
 conf.registerChannelValue(OperGuard, "selfOp",
     registry.Boolean(True, """Give myself op on joining (SAMODE). Set False for
     channels I was invited to, so their own ops stay in charge."""))
+
+conf.registerChannelValue(OperGuard, "invited",
+    registry.Boolean(False, """Set by the bot on a channel it joined because it
+    was invited: a kick there is final."""))
+
+conf.registerChannelValue(OperGuard, "greeted",
+    registry.Boolean(False, """Set by the bot once it has introduced itself in
+    a channel it was invited to."""))
+
+conf.registerChannelValue(OperGuard, "unwanted",
+    registry.Boolean(False, """Set by the bot when it is kicked: it does not
+    join this channel on its own again. An invite clears it."""))
+
+conf.registerGlobalValue(OperGuard, "attackJoin",
+    registry.Boolean(False, """Join, uninvited, a channel that suddenly fills
+    with users, watch it, and leave when it is quiet again."""))
+conf.registerGlobalValue(OperGuard, "attackUsers",
+    registry.PositiveInteger(15, """This many new users make an attack."""))
+conf.registerGlobalValue(OperGuard, "attackSeconds",
+    registry.PositiveInteger(30, """...when they arrive within this time."""))
+conf.registerGlobalValue(OperGuard, "attackLeaveAfter",
+    registry.PositiveInteger(600, """Leave a channel joined for an attack after
+    this many seconds without a new incident."""))
 
 conf.registerGlobalValue(OperGuard, "proxyCheck",
     registry.Boolean(False, """Port-scan the public IP of each new connection

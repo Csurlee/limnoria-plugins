@@ -71,6 +71,7 @@ For IRC operators only, except `unkline`. `list OperGuard` and `help <command>` 
 | `operkill <nick> [reason]` | KILL |
 | `operunban <ip or nick>`, `unoperban`, `unopershun <ip>` | undo |
 | `operlist`, `opersearch <text>`, `opershow <id>` | active bans and history |
+| `chanlog <#channel> [lines]` | what the bot did in a channel: invites, refusals, joins, kicks, bans |
 | `opernote <id> <text>`, `operexpire <id> <time>`, `operlift <id>` | manage one entry |
 | `unkline <nick>` | a channel op lifts an automatic ban set from their channel |
 
@@ -102,8 +103,26 @@ registered and voiced users. Start with long windows or short bans and watch the
 
 ### Invites
 
-With `acceptInvites True`, anyone can `/invite` the bot. It joins, reports to the oper channel, does
-not op itself there, and leaves for good when kicked. Detectors apply there if `watch` is on globally.
+With `acceptInvites True`, anyone can `/invite` the bot. It joins, ops itself, reports to the oper
+channel, introduces itself once in one line, and after a kick never comes back on its own, only when
+invited. Detectors apply there if `watch` is on.
+
+`inviteRegisteredOnly` and `inviteMinUsers` limit invites to registered channels of a given size. A
+user who is not a bot admin gets one invite in `inviteDays` (7, `0` for no limit), counted by host
+and services account. A refused invite uses up that week too. The bot never answers the inviter: why
+it did not join, and when the channel was last invited, go to the oper channel.
+
+### Attacked channels
+
+```
+config plugins.OperGuard.attackJoin True
+```
+
+The bot then reads the channel list every 10 s. A channel that gains `attackUsers` (15) users within
+`attackSeconds` (30) is joined uninvited, watched and reported to the oper channel. The bot leaves
+after `attackLeaveAfter` (600) quiet seconds, and after a kick never returns on its own. Nothing is
+judged in the first 2 minutes after connecting. It is off by default, and a busy channel after an
+event can trigger it too.
 
 ### Proxy check
 

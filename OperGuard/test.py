@@ -29,6 +29,13 @@ class OperGuardTestCase(ChannelPluginTestCase):
                                           CFG.exempt)]
         self._default_networks = list(CFG.networks())
         CFG.networks.setValue([self.irc.network])
+        db = self._plugin._history.db
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='invites'").fetchone():
+            with db:
+                db.execute("DELETE FROM invites")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='chanlog'").fetchone():
+            with db:
+                db.execute("DELETE FROM chanlog")
         self._drain()
 
     def tearDown(self):
@@ -100,6 +107,28 @@ class OperGuardTestCase(ChannelPluginTestCase):
 
     def test_default_network_list_is_empty(self):
         self.assertEqual(self._default_networks, [])
+
+    # ---- the channel log ----
+
+    def test_chanlog_tells_an_oper_why_i_did_not_join(self):
+        self._admin_invite("#small")
+        self._listed("#small", 80, "nt")
+        said = self._said(self._as_oper("chanlog #small"))
+        self.assertIn("not joining", said)
+        self.assertIn("it is not registered", said)
+
+    def test_chanlog_shows_bans_and_kicks_of_that_channel_only(self):
+        CFG.autoBan.setValue(True)
+        self._kick()
+        self._whois("spammer")
+        said = self._said(self._as_oper("chanlog %s" % self.channel))
+        self.assertIn("GZLINE of spammer", said)
+        self.assertIn("nothing", self._said(self._as_oper("chanlog #elsewhere")).lower())
+
+    def test_chanlog_is_for_opers(self):
+        sent = self._command("chanlog #small")
+        self.assertEqual([m.command for m in sent], ["WHOIS"])
+        self._assert_refused(self._whois("boss", "admin", "staff.example"), OPER_ONLY)
 
     # ---- caller checks ----
 
@@ -263,7 +292,7 @@ class OperGuardTestCase(ChannelPluginTestCase):
 
     def _invite(self, channel="#guest"):
         self.irc.feedMsg(ircmsgs.IrcMsg(command="INVITE", args=(self.nick, channel),
-                                        prefix="guest!u@guest.example"))
+                                        prefix="guest!u@__no_testcap__.example"))
         out = []
         while (m := self.irc.takeMsg()) is not None:
             out.append(m)
@@ -272,7 +301,7 @@ class OperGuardTestCase(ChannelPluginTestCase):
     def test_invite_ignored_unless_enabled(self):
         self.assertNotIn("JOIN", [m.command for m in self._invite()])
 
-    def test_invite_joins_reports_and_does_not_self_op(self):
+    def test_invite_joins_reports_ops_and_greets_once(self):
         for value, new in ((CFG.acceptInvites, True), (CFG.operChannel, "#opers"),
                            (conf.supybot.protocols.irc.queuing.rateLimit.join, 0)):
             self.addCleanup(value.setValue, value())
@@ -280,7 +309,21 @@ class OperGuardTestCase(ChannelPluginTestCase):
         done = self._invite()
         self.assertIn(("#guest",), [m.args for m in done if m.command == "JOIN"])
         self.assertIn("invited by guest", self._said(done))
-        self.assertEqual(self._samode_after_join("#guest"), [])
+        for value, new in ((CFG.watch, True), (CFG.floodPermit, 5),
+                           (CFG.capsPermit, -1)):
+            self.addCleanup(value.setValue, value())
+            value.setValue(new)
+        self.irc.feedMsg(ircmsgs.join("#guest", prefix=self.prefix))
+        first = self._drain()
+        self.assertIn(("SAMODE", "#guest", "+o", self.nick), self._raw(first))
+        greeting = self._said(first)
+        self.assertIn("floods", greeting)
+        self.assertNotIn("caps", greeting)  # that detector is off
+        self.assertEqual(len([m for m in first if m.command == "PRIVMSG"
+                              and m.args[0] == "#guest"]), 1)
+        self.assertIn("unkline", greeting)
+        self.irc.feedMsg(ircmsgs.join("#guest", prefix=self.prefix))
+        self.assertNotIn("unkline", self._said(self._drain()))
 
     def _unkline(self, prefix):
         self.irc.feedMsg(ircmsgs.privmsg(self.nick, "unkline spammer", prefix=prefix))
@@ -336,7 +379,86 @@ class OperGuardTestCase(ChannelPluginTestCase):
         self.assertEqual(self._proxy("8.8.8.8", enabled=False)[1], [])
 
 
+    def _limited_invite(self, users, modes):
+        for value, new in ((CFG.acceptInvites, True), (CFG.operChannel, "#opers"),
+                           (CFG.inviteRegisteredOnly, True), (CFG.inviteMinUsers, 51),
+                           (conf.supybot.protocols.irc.queuing.rateLimit.join, 0)):
+            self.addCleanup(value.setValue, value())
+            value.setValue(new)
+        asked = self._invite("#big")
+        self.assertIn(("#big",), [m.args for m in asked if m.command == "LIST"])
+        self._numeric("322", "#big", str(users), "[+%s] topic" % modes)
+        self._numeric("323", "End of /LIST")
+        out = []
+        while (m := self.irc.takeMsg()) is not None:
+            out.append(m)
+        return out
+
+    def test_invite_to_a_big_registered_channel_is_accepted(self):
+        done = self._limited_invite(51, "nrt")
+        self.assertIn(("#big",), [m.args for m in done if m.command == "JOIN"])
+
+    def test_invite_refused_when_too_small_or_unregistered(self):
+        done = self._limited_invite(50, "nt")
+        self.assertNotIn("JOIN", [m.command for m in done])
+        self.assertIn("it is not registered and it has 50 users and needs 51",
+                      self._said(done))
+
+    def _admin_invite(self, channel):
+        for value, new in ((CFG.acceptInvites, True), (CFG.operChannel, "#opers"),
+                           (CFG.inviteRegisteredOnly, True), (CFG.inviteMinUsers, 51),
+                           (conf.supybot.protocols.irc.queuing.rateLimit.join, 0)):
+            self.addCleanup(value.setValue, value())
+            value.setValue(new)
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="INVITE", args=(self.nick, channel),
+                                        prefix="adm!a@admin.example"))
+        out = []
+        while (m := self.irc.takeMsg()) is not None:
+            out.append(m)
+        return out
+
+    def _listed(self, channel, users, modes):
+        self._numeric("322", channel, str(users), "[+%s] topic" % modes)
+        self._numeric("323", "End of /LIST")
+        out = []
+        while (m := self.irc.takeMsg()) is not None:
+            out.append(m)
+        return out
+
+    def test_admin_invite_to_an_unregistered_channel_is_refused(self):
+        sent = self._admin_invite("#small")
+        self.assertNotIn("JOIN", [m.command for m in sent])
+        done = self._listed("#small", 80, "nt")
+        self.assertNotIn("JOIN", [m.command for m in done])
+        self.assertNotIn("NOTICE", [m.command for m in done])
+        self.assertEqual({m.args[0] for m in done if m.command == "PRIVMSG"},
+                         {"#opers"})  # the inviter hears nothing
+        self.assertIn("it is not registered", self._said(done))
+        self.assertIn("Last invite before this: none", self._said(done))
+
+    def test_admin_invite_needs_no_users_and_a_kick_is_final(self):
+        self._admin_invite("#small")
+        done = self._listed("#small", 5, "nrt")
+        self.assertIn(("#small",), [m.args for m in done if m.command == "JOIN"])
+        channels = conf.supybot.networks.get(self.irc.network).channels()
+        self.assertIn("#small", channels)
+        self.assertEqual(self._samode_after_join("#small"),
+                         [("SAMODE", "#small", "+o", self.nick)])
+        self._plugin.do376(self.irc, None)  # a reconnect must not make it home
+        self.assertNotIn("#small", self._plugin._home[self.irc.network])
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="KICK", args=("#small", self.nick),
+                                        prefix="adm!a@admin.example"))
+        self.assertNotIn("#small", channels)
+
+    def test_admin_invite_back_to_a_home_channel_joins_at_once(self):
+        self._plugin._home[self.irc.network] = {"#homechan"}
+        sent = self._admin_invite("#HomeChan")
+        self.assertIn(("#HomeChan",), [m.args for m in sent if m.command == "JOIN"])
+        self.assertNotIn("LIST", [m.command for m in sent])
+        self.assertTrue(CFG.selfOp.getSpecific(self.irc.network, "#HomeChan")())
+
 SPAM = "spam!u@bad.example"
+
 
 class Harness:
     """Shared by the test cases below: a fake clock, settings that are put
@@ -420,6 +542,186 @@ class Harness:
     def _lines(self, *texts, **kw):
         return [lambda t=t: self._say(t, **kw) for t in texts]
 
+
+
+class AttackTestCase(Harness, ChannelPluginTestCase):
+    """Joining a channel on my own when it suddenly fills up."""
+
+    plugins = ("OperGuard",)
+
+    def setUp(self):
+        super().setUp()
+        self._set(attackJoin=True, attackUsers=15, attackSeconds=30,
+                  attackLeaveAfter=600)
+        join = conf.supybot.protocols.irc.queuing.rateLimit.join
+        self.addCleanup(join.setValue, join())
+        join.setValue(0)
+        self._plugin.do376(self.irc, None)
+        self._clock += 200  # past the warm-up after connecting
+        self._all()
+
+    def _all(self):
+        out = []
+        while (m := self.irc.takeMsg()) is not None:
+            out.append(m)
+        return out
+
+    def _census(self, after=10, **channels):
+        """One round: the bot asks for the channel list and gets this one."""
+        self._clock += after
+        self._plugin._census(self.irc)
+        sent = self._all()
+        if not [m for m in sent if m.command == "LIST"]:
+            return sent
+        for name, users in channels.items():
+            self._numeric("322", "#" + name, str(users), "[+nt] topic")
+        self._numeric("323", "End of /LIST")
+        return sent + self._all()
+
+    def _joined_it(self, msgs):
+        return ("#raid",) in [m.args for m in msgs if m.command == "JOIN"]
+
+    def _attack(self):
+        self._census(raid=3)
+        return self._census(raid=20)
+
+    def test_a_sudden_crowd_makes_me_join_once(self):
+        self._census(raid=3)
+        self.assertFalse(self._joined_it(self._census(raid=17)))  # 14 new
+        done = self._census(raid=18)  # 15 new within 30 s
+        self.assertTrue(self._joined_it(done))
+        self.assertIn("#raid", " ".join(m.args[1] for m in done if m.command == "PRIVMSG"))
+        self.assertFalse(self._joined_it(self._census(raid=40)))
+
+    def test_a_new_channel_that_fills_at_once_counts(self):
+        self._census(calm=5)
+        self.assertTrue(self._joined_it(self._census(calm=5, raid=16)))
+
+    def test_slow_growth_is_not_an_attack(self):
+        for users in (3, 8, 13, 18, 23, 28):
+            self.assertFalse(self._joined_it(self._census(after=15, raid=users)))
+
+    def test_nothing_right_after_connecting(self):
+        self._plugin.do376(self.irc, None)
+        self.assertFalse(self._joined_it(self._attack()))
+
+    def test_off_by_default(self):
+        self._set(attackJoin=False)
+        self.assertNotIn("LIST", [m.command for m in self._attack()])
+
+    def test_op_one_short_greeting_and_a_kick_keeps_me_out(self):
+        self._attack()
+        self.irc.feedMsg(ircmsgs.join("#raid", prefix=self.prefix))
+        done = self._all()
+        self.assertIn(("#raid", "+o", self.nick),
+                      [m.args for m in done if m.command == "SAMODE"])
+        said = [m.args[1] for m in done if m.command == "PRIVMSG" and m.args[0] == "#raid"]
+        self.assertEqual(len(said), 1)
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="KICK", args=("#raid", self.nick),
+                                        prefix="op!o@host.example"))
+        self._all()
+        self._census(after=60, raid=3)
+        self.assertFalse(self._joined_it(self._census(raid=30)))
+        self._plugin.do376(self.irc, None)  # a restart changes nothing
+        self._census(after=10 ** 7, raid=3)
+        self.assertFalse(self._joined_it(self._census(raid=30)))
+
+    def test_an_invite_lets_me_back_in_after_a_kick(self):
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="KICK", args=("#Raid", self.nick),
+                                        prefix="op!o@host.example"))
+        self._census(raid=3)
+        self.assertFalse(self._joined_it(self._census(raid=30)))
+        self._set(acceptInvites=True, inviteRegisteredOnly=False, inviteMinUsers=0)
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="INVITE", args=(self.nick, "#Raid"),
+                                        prefix="adm!a@admin.example"))
+        self._all()
+        self.assertFalse(CFG.unwanted.getSpecific(self.irc.network, "#raid")())
+
+    def test_i_leave_when_it_has_been_quiet(self):
+        self._attack()
+        self.irc.feedMsg(ircmsgs.join("#raid", prefix=self.prefix))
+        self._all()
+        self.assertNotIn("PART", [m.command for m in self._census(after=300, raid=20)])
+        done = self._census(after=301, raid=20)
+        self.assertIn("#raid", [m.args[0] for m in done if m.command == "PART"])
+
+    def test_an_invite_waiting_for_its_list_is_not_answered_by_mine(self):
+        self._set(acceptInvites=True, inviteRegisteredOnly=True)
+        self._plugin._census(self.irc)
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="INVITE", args=(self.nick, "#mine"),
+                                        prefix="adm!a@admin.example"))
+        self._all()
+        self._numeric("323", "End of /LIST")  # the census ends first
+        self.assertEqual([m for m in self._all() if m.command == "NOTICE"], [])
+        self._numeric("322", "#mine", "9", "[+nrt] topic")
+        self._numeric("323", "End of /LIST")
+        self.assertIn(("#mine",), [m.args for m in self._all() if m.command == "JOIN"])
+
+
+class InviteLimitTestCase(Harness, ChannelPluginTestCase):
+    """One invite per user per week, explained to the opers only."""
+
+    plugins = ("OperGuard",)
+
+    def setUp(self):
+        super().setUp()
+        self._set(acceptInvites=True, inviteRegisteredOnly=False,
+                  inviteMinUsers=0, inviteDays=7, operChannel="#opers")
+        join = conf.supybot.protocols.irc.queuing.rateLimit.join
+        self.addCleanup(join.setValue, join())
+        join.setValue(0)
+
+    def _ask(self, channel, host="one.example", nick="guest", account=None, after=60):
+        self._clock += after
+        msg = ircmsgs.IrcMsg(command="INVITE", args=(self.nick, channel),
+                             prefix="%s!u@%s__no_testcap__" % (nick, host))
+        if account:
+            msg.server_tags["account"] = account
+        self.irc.feedMsg(msg)
+        out = []
+        while (m := self.irc.takeMsg()) is not None:
+            out.append(m)
+        return out
+
+    def _joined_it(self, msgs):
+        return "JOIN" in [m.command for m in msgs]
+
+    def test_a_second_invite_within_a_week_only_tells_the_opers(self):
+        self.assertTrue(self._joined_it(self._ask("#one")))
+        done = self._ask("#two")
+        self.assertFalse(self._joined_it(done))
+        self.assertEqual([(m.command, m.args[0]) for m in done], [("PRIVMSG", "#opers")])
+        self.assertIn("one invite in 7 days", done[0].args[1])
+        self.assertIn("Last invite for #two before this: none", done[0].args[1])
+        self.assertTrue(self._joined_it(self._ask("#two", after=7 * 86400)))
+
+    def test_a_new_nick_or_host_does_not_get_round_it(self):
+        self._ask("#one", account="guest")
+        self.assertFalse(self._joined_it(self._ask("#two", nick="other")))
+        self.assertFalse(self._joined_it(
+            self._ask("#three", host="two.example", account="guest")))
+
+    def test_the_opers_see_when_the_channel_was_last_invited(self):
+        self._ask("#one")
+        self._ask("#two", host="two.example")
+        done = self._ask("#one", host="two.example")
+        self.assertRegex(done[0].args[1], r"before this: \d{4}-\d\d-\d\d \d\d:\d\d")
+
+    def test_a_flood_of_invites_is_reported_once_an_hour(self):
+        self._ask("#one")
+        self.assertEqual(len(self._ask("#two", after=1)), 1)
+        self.assertEqual(self._ask("#three", after=1), [])
+        self.assertEqual(len(self._ask("#four", after=3600)), 1)
+
+    def test_bot_admins_are_not_limited(self):
+        for channel in ("#one", "#two"):
+            self._clock += 60
+            self.irc.feedMsg(ircmsgs.IrcMsg(command="INVITE", args=(self.nick, channel),
+                                            prefix="adm!a@admin.example"))
+            out = []
+            while (m := self.irc.takeMsg()) is not None:
+                out.append(m)
+            self.assertTrue(self._joined_it(out))
 
 
 class DetectorTestCase(Harness, ChannelPluginTestCase):

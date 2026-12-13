@@ -49,6 +49,19 @@ test("scores only logged-in ops of busy unregistered channels", () => {
   }
 });
 
+test("a channel earns nothing until it has existed for two days", () => {
+  const { s, scores, later } = setup();
+  const n = 1_000_000_000 / 1000; // the test clock, in seconds
+  const make = (name: string, ts: number) => s.line(`:001 SJOIN ${ts} ${name} +nt :@${uid(1)} ${uid(2)} ${uid(3)} ${uid(4)}`);
+  make("#new", n - 86_400);
+  s.score();
+  expect(scores.top("#new")).toEqual([]);
+  expect(scores.top("#a")).toEqual([{ account: "alice", points: 1 }]);
+  later(1);
+  s.score();
+  expect(scores.top("#new")).toEqual([{ account: "alice", points: 1 }]);
+});
+
 test("scores expire and survive a restart", () => {
   const path = `/tmp/chanfix-${crypto.randomUUID()}.db`;
   const { s, scores, later } = setup();
@@ -263,7 +276,7 @@ test("scores saved before first-opped times were kept survive", () => {
   const path = `/tmp/chanfix-${crypto.randomUUID()}.db`, old = new Database(path);
   old.run("CREATE TABLE score (channel TEXT, account TEXT, points INTEGER, seen INTEGER, PRIMARY KEY (channel, account))");
   old.run("INSERT INTO score VALUES ('#a', 'alice', 9, 5000)"); old.close();
-  const scores = new Scores(path, RULES, () => 6000);
+  const scores = new Scores(path, { ...RULES, minAgeDays: 0 }, () => 6000); // the test channel is a second old
   expect(scores.top("#a")).toEqual([{ account: "alice", points: 9 }]);
   expect(scores.opTimes("#a", "alice")).toEqual({ first: 5000, last: 5000 });
   const { s } = setup(); scores.round(s.net);

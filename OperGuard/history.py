@@ -30,9 +30,46 @@ class History:
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS notes (entry INTEGER, time REAL, by TEXT,"
                 " text TEXT)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS invites (network TEXT, time REAL,"
+                " host TEXT, account TEXT, channel TEXT, counted INTEGER)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS chanlog (network TEXT, time REAL,"
+                " channel TEXT, text TEXT)")
 
     def close(self):
         self.db.close()
+
+    def log(self, network, channel, text, now):
+        with self.db:
+            self.db.execute("INSERT INTO chanlog VALUES (?,?,?,?)",
+                            (network, now, channel, text))
+
+    def events(self, network, channel, limit):
+        """The newest entries for a channel, oldest first."""
+        rows = self.db.execute(
+            "SELECT time, text FROM chanlog WHERE network=? AND channel=?"
+            " ORDER BY time DESC, rowid DESC LIMIT ?",
+            (network, channel, limit)).fetchall()
+        return rows[::-1]
+
+    def add_invite(self, network, host, account, channel, counted, now):
+        with self.db:
+            self.db.execute("INSERT INTO invites VALUES (?,?,?,?,?,?)",
+                            (network, now, host, account, channel, int(counted)))
+
+    def invited_by(self, network, host, account):
+        """When this user's last invite that counted was, or None."""
+        return self.db.execute(
+            "SELECT max(time) FROM invites WHERE network=? AND counted=1"
+            " AND (host=? OR (account=? AND account!=''))",
+            (network, host, account)).fetchone()[0]
+
+    def invited_to(self, network, channel):
+        """When anyone last invited me to this channel, or None."""
+        return self.db.execute(
+            "SELECT max(time) FROM invites WHERE network=? AND channel=?",
+            (network, channel)).fetchone()[0]
 
     def add(self, network, kind, mask, nick, channel, by, reason, expires, now):
         """A newer entry for the same type and mask replaces the active one."""
@@ -65,6 +102,7 @@ class History:
                     "DELETE FROM notes WHERE entry IN"
                     " (SELECT id FROM entries WHERE lifted_at<=?)", (old,))
                 self.db.execute("DELETE FROM entries WHERE lifted_at<=?", (old,))
+                self.db.execute("DELETE FROM chanlog WHERE time<=?", (old,))
 
     def get(self, network, ident):
         return self.db.execute("SELECT * FROM entries WHERE network=? AND id=?",

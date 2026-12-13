@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { type Channel, type Network, lower } from "./state";
 
-export type Rules = { minUsers: number; expireDays: number; minScore: number; topShare: number; maxOps: number; maxScore: number; clearScore: number };
-export const DEFAULTS: Rules = { minUsers: 4, expireDays: 14, minScore: 6, topShare: 0.3, maxOps: 5, maxScore: 4032, clearScore: 36 };
+export type Rules = { minAgeDays: number; minUsers: number; expireDays: number; minScore: number; topShare: number; maxOps: number; maxScore: number; clearScore: number };
+export const DEFAULTS: Rules = { minAgeDays: 2, minUsers: 4, expireDays: 14, minScore: 6, topShare: 0.3, maxOps: 5, maxScore: 4032, clearScore: 36 };
 export const OPS = ["q", "a", "o"];
 
 export const opped = (c: Channel) => [...c.members.values()].some(s => OPS.some(m => s.has(m)));
@@ -19,11 +19,13 @@ export class Scores {
     }
   }
 
-  /** One point per logged-in op of each unregistered channel that is busy enough. */
+  /** One point per logged-in op of each unregistered channel that is busy and old enough. */
   round(net: Network): void {
     this.db.run("DELETE FROM score WHERE seen < ?", [this.now() - this.rules.expireDays * 86_400_000]);
     for (const c of net.channels.values()) {
       if (c.modes.has("r") || c.members.size < this.rules.minUsers) continue;
+      // c.ts is when the server created the channel: one that empties starts again
+      if (this.now() - c.ts * 1000 < this.rules.minAgeDays * 86_400_000) continue;
       const accounts = new Set<string>(); // two clients of one account score once
       for (const [uid, status] of c.members) {
         const account = net.users.get(uid)?.account;

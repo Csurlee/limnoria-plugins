@@ -5,7 +5,7 @@ import re
 import socket
 import time
 
-from supybot import callbacks, conf, ircdb, ircmsgs, ircutils, log, world
+from supybot import callbacks, conf, ircdb, ircmsgs, ircutils, log, schedule, world
 from supybot.commands import optional, wrap
 
 from . import detect, history
@@ -15,6 +15,8 @@ RANKS = "~&@%"  # owner, admin, op, halfop
 CONNECT = re.compile(
     r"Client connecting: (\S+) \((\S+)@(\S+)\) \[([0-9A-Fa-f.:]+)\]")
 SCANS_AT_ONCE = 10
+CENSUS_SECONDS = 10  # how often the channel list is read
+WARM_UP = 120  # after connecting everyone is still coming back
 
 
 class OperGuard(callbacks.Plugin):
@@ -29,6 +31,7 @@ class OperGuard(callbacks.Plugin):
         super().__init__(irc)
         self._now = time.time
         self._whois = {}  # (network, nick) -> {"data": {...}, "waiting": [fn]}
+        self._home = {}  # network -> channels it already had when it connected
         self._recent = {}  # (network, ip) -> time of the last automatic ban
         self._history = history.History(
             conf.supybot.directories.data.dirize("OperGuard.db"))
@@ -41,6 +44,16 @@ class OperGuard(callbacks.Plugin):
         self._defence = {}  # (network, channel) -> until
         self._scanned = {}  # (network, ip) -> time of the last proxy check
         self._scanning = 0
+        self._invites = {}  # (network, channel) -> waiting for the channel list
+        self._too_many = {}  # (network, host) -> when the opers were last told
+        self._lists = {}  # network -> [(invite key, or None for mine, time)]
+        self._counts = {}  # network -> the channel list being read
+        self._history_of = {}  # network -> [(time, {channel: users})]
+        self._connected = {}  # network -> time of the end of MOTD
+        self._attacked = {}  # (network, channel) -> time of the last incident
+        self._stay_out = {}  # (network, channel) -> until
+        schedule.addPeriodicEvent(self._census_all, CENSUS_SECONDS,
+                                  "OperGuard.census", now=False)
 
     def _active(self, irc):
         return irc.network in self.registryValue("networks")
@@ -129,6 +142,35 @@ class OperGuard(callbacks.Plugin):
     def _say(self, irc, to, text):
         irc.queueMsg(ircmsgs.privmsg(to, text))
 
+    def _greeting(self, irc, channel):
+        """One line: what I do here, from the detectors that are on."""
+        def get(name):
+            return self.registryValue(name, channel, irc.network)
+
+        on = []
+        if get("watch"):
+            for names, what in (
+                    (("flood", "cycle", "nickChange"), "floods"),
+                    (("repeat", "massRepeat", "spread"), "repeats"),
+                    (("caps",), "caps"), (("highlight",), "mass highlights"),
+                    (("ctcp", "notice"), "CTCP/notice spam")):
+                if any(get(name + "Permit") >= 0 for name in names):
+                    on.append(what)
+        if not on:
+            return "Hi, I'm %s. Kick me and I stay out." % irc.nick
+        return ("Hi, I'm %s: %s get a %s network ban. Voice your bots. Ops: "
+                "/msg %s unkline <nick>. Kick me and I stay out."
+                % (irc.nick, ", ".join(on),
+                   self.registryValue("autoBanDuration"), irc.nick))
+
+    def _log(self, irc, channel, text):
+        """Remember what happened in a channel, for chanlog."""
+        self._history.log(irc.network, ircutils.toLower(channel), text, self._now())
+
+    def _when(self, at):
+        return "none" if at is None else time.strftime("%Y-%m-%d %H:%M",
+                                                      time.localtime(at))
+
     def _report(self, irc, text):
         channel = self.registryValue("operChannel")
         if channel:
@@ -151,6 +193,9 @@ class OperGuard(callbacks.Plugin):
     def _set_ban(self, irc, command, nick, ip, duration, reason, channel, by):
         mask = "*@%s" % ip
         self._send(irc, command, mask, duration, reason)
+        if channel:
+            self._log(irc, channel, "%s of %s (%s) for %s: %s" % (
+                command, nick, ip, duration, reason))
         self._record(irc, command, mask, nick, channel, by, reason,
                      history.seconds(duration))
 
@@ -335,6 +380,8 @@ class OperGuard(callbacks.Plugin):
                  and e["reason"] == "%s in %s" % (e["by"], e["channel"])
                  and any(ircutils.strEqual(e["channel"], c) for c in mine)]
         for entry in found:
+            self._log(irc, entry["channel"], "ban of %s lifted by %s (unkline)" % (
+                nick, msg.nick))
             self._lift_ban(irc, "GZLINE", entry["mask"], msg.nick)
             self._report(irc, "%s lifted the ban on %s from %s" % (
                 msg.nick, nick, entry["channel"]))
@@ -400,6 +447,24 @@ class OperGuard(callbacks.Plugin):
             action(reply, entry)
 
         self._as_oper(irc, msg, checked)
+
+    def chanlog(self, irc, msg, args, channel, lines):
+        """<#channel> [<lines>]
+
+        What I did in a channel: invites, joins, kicks and bans. 10 lines,
+        at most 30. IRC operators only.
+        """
+        def action(reply):
+            found = self._swept().events(
+                irc.network, ircutils.toLower(channel), min(lines or 10, 30))
+            if not found:
+                reply("nothing logged for %s." % channel, private=True)
+            for row in found:
+                reply("%s %s" % (self._when(row["time"]), row["text"]), private=True)
+
+        self._as_oper(irc, msg, action)
+
+    chanlog = wrap(chanlog, ["channel", optional("positiveInt")])
 
     def operlist(self, irc, msg, args):
         """takes no arguments
@@ -548,6 +613,13 @@ class OperGuard(callbacks.Plugin):
         # before the command is read, judged by this very line's account tag
         if msg.command == "PRIVMSG" and ircutils.isUserHostmask(msg.prefix):
             self._login(irc, msg.prefix, msg.server_tags.get("account"))
+        # handled here and then dropped, or the Admin plugin would join an
+        # admin's invite whatever the invite rules say
+        if (msg.command == "INVITE" and self._active(irc)
+                and self.registryValue("acceptInvites")
+                and ircutils.strEqual(msg.args[0], irc.nick)):
+            self.doInvite(irc, msg)
+            return None
         return msg
 
     def doAccount(self, irc, msg):
@@ -556,6 +628,7 @@ class OperGuard(callbacks.Plugin):
             self._logout(key)
 
     def die(self):
+        schedule.removeEvent("OperGuard.census")
         for key in list(self._authed):
             self._logout(key)
         self._history.close()
@@ -619,6 +692,8 @@ class OperGuard(callbacks.Plugin):
 
     def _incident_in(self, irc, channel):
         where = (irc.network, ircutils.toLower(channel))
+        if where in self._attacked:
+            self._attacked[where] = self._now()
         permit = self.registryValue("defencePermit", channel, irc.network)
         if permit < 0:
             return
@@ -785,6 +860,8 @@ class OperGuard(callbacks.Plugin):
     def doPart(self, irc, msg):
         for channel in msg.args[0].split(","):
             self._left(irc, msg, msg.nick, channel)
+            if ircutils.strEqual(msg.nick, irc.nick):  # told to leave
+                self._home.get(irc.network, set()).discard(ircutils.toLower(channel))
 
     def doQuit(self, irc, msg):
         self._logout((irc.network, msg.prefix))
@@ -832,6 +909,15 @@ class OperGuard(callbacks.Plugin):
             if self.registryValue("selfOp", channel, irc.network):
                 irc.queueMsg(ircmsgs.IrcMsg(command="SAMODE",
                                             args=(channel, "+o", irc.nick)))
+            if (ircutils.toLower(channel) in [c for n, c in self._attacked
+                                               if n == irc.network]):
+                self._say(irc, channel, "Hi, I'm %s: many users joined at once, "
+                          "so I'm watching for a while. Kick me and I stay out."
+                          % irc.nick)
+            elif (self.registryValue("invited", channel, irc.network)
+                    and not self.registryValue("greeted", channel, irc.network)):
+                self.setRegistryValue("greeted", True, channel, irc.network)
+                self._say(irc, channel, self._greeting(irc, channel))
         elif self._watched(irc, channel):
             self._joined(irc, msg, channel)
 
@@ -885,14 +971,176 @@ class OperGuard(callbacks.Plugin):
         finally:
             self._scanning -= 1
 
+    def do376(self, irc, msg):  # end of MOTD: remember the home channels
+        self._connected[irc.network] = self._now()
+        for store in (self._lists, self._counts, self._history_of):
+            store.pop(irc.network, None)
+        for key in [k for k in self._attacked if k[0] == irc.network]:
+            del self._attacked[key]
+        channels = conf.supybot.networks.get(irc.network).channels()
+        self._home[irc.network] = {
+            ircutils.toLower(c) for c in channels
+            if self.registryValue("selfOp", c, irc.network)
+            and not self.registryValue("invited", c, irc.network)}
+
+    do422 = do376  # no MOTD
+
     def doInvite(self, irc, msg):
 
         channel = msg.args[1]
         if not (self._active(irc) and self.registryValue("acceptInvites")
-                and irc.isChannel(channel) and channel not in irc.state.channels
+                and irc.isChannel(channel)
+                and (channel not in irc.state.channels
+                     or (irc.network, ircutils.toLower(channel)) in self._attacked)
                 and not ircdb.checkIgnored(msg.prefix)):
             return
-        self.setRegistryValue("selfOp", False, channel, irc.network)
+        if ircutils.toLower(channel) in self._home.get(irc.network, ()):
+            group = conf.supybot.networks.get(irc.network)
+            irc.queueMsg(group.channels.join(channel))
+            return
+        admin = ircdb.checkCapability(msg.prefix, "admin")
+        # invites are remembered on disk; nothing is ever said to the inviter
+        now, name = self._now(), ircutils.toLower(channel)
+        host = ircutils.hostFromHostmask(msg.prefix).lower()
+        account = (msg.server_tags.get("account") or "").lower()
+        before = self._when(self._history.invited_to(irc.network, name))
+        days = self.registryValue("inviteDays")
+        last = self._history.invited_by(irc.network, host, account)
+        if not admin and days and last is not None and now - last < days * 86400:
+            told = self._too_many.get((irc.network, host))
+            if told is None or now - told >= 3600:
+                self._too_many[(irc.network, host)] = now
+                self._history.add_invite(irc.network, host, account, name, False, now)
+                why = ("not joining %s, invited by %s: one invite in %d days, "
+                       "their last was %s. Last invite for %s before this: %s." % (
+                           channel, msg.prefix, days, self._when(last), channel,
+                           before))
+                self._log(irc, channel, why)
+                self._report(irc, why)
+            return
+        self._history.add_invite(irc.network, host, account, name, True, now)
+        least = 0 if admin else self.registryValue("inviteMinUsers")
+        if not (least or self.registryValue("inviteRegisteredOnly")):
+            self._accept(irc, channel, msg.prefix)
+            return
+        key = (irc.network, ircutils.toLower(channel))
+        waiting = self._invites.get(key)
+        if waiting and self._now() - waiting["at"] < 30:
+            return
+        self._invites[key] = {"channel": channel, "by": msg.prefix,
+                              "at": self._now(), "users": 0, "modes": "",
+                              "least": least, "before": before}
+        self._list(irc, key, channel)
+
+    # --- the channel list: for invites, and to see a channel being flooded ---
+
+    def _list(self, irc, key, *args):
+        """Ask for the list and remember what for: replies come in order."""
+        self._lists.setdefault(irc.network, []).append((key, self._now()))
+        irc.queueMsg(ircmsgs.IrcMsg(command="LIST", args=args))
+
+    def _census_all(self):
+        for irc in world.ircs:
+            try:
+                self._census(irc)
+            except Exception:
+                log.exception("OperGuard: channel census on %s", irc.network)
+
+    def _census(self, irc):
+        if not (self._active(irc) and self.registryValue("attackJoin")):
+            return
+        waiting = [item for item in self._lists.get(irc.network, [])
+                   if self._now() - item[1] < 60]
+        self._lists[irc.network] = waiting
+        if not any(key is None for key, _ in waiting):
+            self._counts[irc.network] = {}
+            self._list(irc, None)
+
+    def _counted(self, irc, counts):
+        now, network = self._now(), irc.network
+        window = self.registryValue("attackSeconds")
+        past = [(at, seen) for at, seen in self._history_of.get(network, [])
+                if now - at <= window]
+        self._history_of[network] = past + [(now, counts)]
+        warm = now - self._connected.get(network, 0) >= WARM_UP
+        for name, users in counts.items():
+            key = (network, ircutils.toLower(name))
+            gained = users - min((seen.get(name, 0) for _, seen in past),
+                                 default=users)
+            if not warm or gained < self.registryValue("attackUsers"):
+                continue
+            if key in self._attacked:
+                self._attacked[key] = now
+            elif (name not in irc.state.channels
+                    and now >= self._stay_out.get(key, 0)
+                    and not self.registryValue("unwanted", name, network)):
+                self._defend(irc, name, gained)
+        self._leave_quiet(irc)
+
+    def _defend(self, irc, channel, gained):
+        key = (irc.network, ircutils.toLower(channel))
+        self._attacked[key] = self._now()
+        self._stay_out[key] = self._now() + 600  # no hammering a closed channel
+        self.setRegistryValue("selfOp", True, channel, irc.network)
+        if "Channel" in conf.supybot.plugins._children:
+            conf.supybot.plugins.Channel.alwaysRejoin.getSpecific(
+                irc.network, channel).setValue(False)
+        irc.queueMsg(ircmsgs.join(channel))
+        self._log(irc, channel, "joining uninvited: %d new users" % gained)
+        self._report(irc, "%d new users in %s within %d s: joining" % (
+            gained, channel, self.registryValue("attackSeconds")))
+
+    def _leave_quiet(self, irc):
+        after = self.registryValue("attackLeaveAfter")
+        for key, last in list(self._attacked.items()):
+            if key[0] == irc.network and self._now() - last >= after:
+                del self._attacked[key]
+                irc.queueMsg(ircmsgs.part(key[1], "it is quiet again"))
+                self._log(irc, key[1], "left: quiet again")
+                self._report(irc, "left %s: quiet again" % key[1])
+
+    def do322(self, irc, msg):  # one channel of a LIST
+        queue = self._lists.get(irc.network)
+        if queue and queue[0][0] is None:
+            self._counts.setdefault(irc.network, {})[
+                ircutils.toLower(msg.args[1])] = int(msg.args[2])
+            return
+        entry = self._invites.get((irc.network, ircutils.toLower(msg.args[1])))
+        if entry:
+            entry["users"] = int(msg.args[2])
+            modes = re.match(r"\[\+(\S*)", ircutils.stripFormatting(msg.args[3]))
+            entry["modes"] = modes.group(1).rstrip("]") if modes else ""
+
+    def do323(self, irc, msg):  # end of LIST
+        queue = self._lists.get(irc.network)
+        asked = queue.pop(0)[0] if queue else False
+        if asked is None:
+            self._counted(irc, self._counts.pop(irc.network, {}))
+            return
+        for key, entry in list(self._invites.items()):
+            if key[0] != irc.network or (asked and key != asked):
+                continue
+            del self._invites[key]
+            why = []
+            if (self.registryValue("inviteRegisteredOnly")
+                    and "r" not in entry["modes"]):
+                why.append("it is not registered")
+            least = entry["least"]
+            if entry["users"] < least:
+                why.append("it has %d users and needs %d" % (entry["users"], least))
+            if not why:
+                self._accept(irc, entry["channel"], entry["by"])
+                continue
+            reason = " and ".join(why)
+            why = "not joining %s, invited by %s: %s. Last invite before this: %s." % (
+                entry["channel"], entry["by"], reason, entry["before"])
+            self._log(irc, entry["channel"], why)
+            self._report(irc, why)
+
+    def _accept(self, irc, channel, by):
+        self.setRegistryValue("selfOp", True, channel, irc.network)
+        self.setRegistryValue("invited", True, channel, irc.network)
+        self.setRegistryValue("unwanted", False, channel, irc.network)
         # a kick means leave: no rejoin
         if "Channel" in conf.supybot.plugins._children:
             conf.supybot.plugins.Channel.alwaysRejoin.getSpecific(
@@ -900,15 +1148,28 @@ class OperGuard(callbacks.Plugin):
         group = conf.supybot.networks.get(irc.network)
         group.channels().add(channel)
         irc.queueMsg(group.channels.join(channel))
-        self._report(irc, "joined %s, invited by %s" % (channel, msg.prefix))
+        self._log(irc, channel, "joined, invited by %s" % by)
+        self._report(irc, "joined %s, invited by %s" % (channel, by))
+        # already here because of an attack: no join will follow to greet on
+        if self._attacked.pop((irc.network, ircutils.toLower(channel)), None):
+            irc.queueMsg(ircmsgs.IrcMsg(command="SAMODE",
+                                        args=(channel, "+o", irc.nick)))
 
     def doKick(self, irc, msg):
         if not self._active(irc):
             return
         channel, victim = msg.args[0], msg.args[1]
         self._gone(irc.network, channel, victim)
+        key = (irc.network, ircutils.toLower(channel))
+        if ircutils.strEqual(victim, irc.nick):
+            # they do not want me here: never come back uninvited
+            self._log(irc, channel, "I was kicked by %s (%s)" % (
+                msg.prefix, msg.args[2] if len(msg.args) > 2 else ""))
+            self._attacked.pop(key, None)
+            self.setRegistryValue("unwanted", True, channel, irc.network)
         if (ircutils.strEqual(victim, irc.nick)
-                and not self.registryValue("selfOp", channel, irc.network)):
+                and (self.registryValue("invited", channel, irc.network)
+                     or not self.registryValue("selfOp", channel, irc.network))):
             # kicked from a channel I was invited to: forget it
             conf.supybot.networks.get(irc.network).channels().discard(channel)
         if not (self.registryValue("autoBan") and ircutils.strEqual(msg.nick, irc.nick)):
