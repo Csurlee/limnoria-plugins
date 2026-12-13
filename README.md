@@ -98,6 +98,9 @@ Detectors: `flood`, `slowFlood`, `repeat`, `slowRepeat`, `massRepeat`, `spread`,
 Never judged: IRC operators, services, the bot, exempt IPs, channel ops and above, and by default
 registered and voiced users. Start with long windows or short bans and watch the oper channel.
 
+When an automatic ban is skipped only because the address is exempt, the oper channel and `chanlog` say
+so, once per channel and address in 10 minutes.
+
 `autoBan True` also turns a kick by this bot into a GZLINE when the kick reason starts with one of
 `autoBanReasons`, so it can back up another anti-spam plugin.
 

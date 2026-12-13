@@ -45,6 +45,7 @@ class OperGuard(callbacks.Plugin):
         self._scanned = {}  # (network, ip) -> time of the last proxy check
         self._scanning = 0
         self._invites = {}  # (network, channel) -> waiting for the channel list
+        self._exempt_told = {}  # (network, channel, refusal) -> when the opers heard
         self._too_many = {}  # (network, host) -> when the opers were last told
         self._lists = {}  # network -> [(invite key, or None for mine, time)]
         self._counts = {}  # network -> the channel list being read
@@ -232,6 +233,8 @@ class OperGuard(callbacks.Plugin):
                 refusal = "logged in to services"
         if refusal:
             log.info("OperGuard: no network ban for %s: %s", nick, refusal)
+            if refusal.endswith("exempt list"):
+                self._tell_exempt(irc, nick, channel, why, refusal)
             return
         ip = target["ip"]
         key = (irc.network, ip)
@@ -244,6 +247,17 @@ class OperGuard(callbacks.Plugin):
         self._report(irc, "GZLINE *@%s for %s: %s!%s@%s, %s in %s" % (
             ip, duration, target["nick"], target["user"], target["host"],
             why, channel))
+
+    def _tell_exempt(self, irc, nick, channel, why, refusal):
+        """The opers should see what I let pass; one line per address."""
+        key = (irc.network, ircutils.toLower(channel), refusal)
+        told = self._exempt_told.get(key)
+        if told is not None and self._now() - told < 600:
+            return
+        self._exempt_told[key] = self._now()
+        text = "not banning %s for %s in %s: %s" % (nick, why, channel, refusal)
+        self._log(irc, channel, text)
+        self._report(irc, text)
 
     # --- commands ---
 

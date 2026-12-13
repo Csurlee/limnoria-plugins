@@ -898,6 +898,25 @@ class DetectorTestCase(Harness, ChannelPluginTestCase):
 
     # ---- off, watched, exempt ----
 
+    def test_an_exempt_flooder_is_reported_to_the_opers_once(self):
+        self._set(floodPermit=0, operChannel="#opers")
+        was = CFG.exempt()
+        self.addCleanup(CFG.exempt.setValue, was)
+        CFG.exempt.setValue(["192.0.2.0/24"])
+        done = []
+        for nick in ("ann", "bob"):
+            self._say("hi", prefix=nick + "!u@bad.example")
+            done += self._answer(nick)
+        self.assertEqual(self._bans(done), [])
+        told = [m.args[1] for m in done if m.command == "PRIVMSG"]
+        self.assertEqual(len(told), 1)
+        self.assertEqual({m.args[0] for m in done if m.command == "PRIVMSG"}, {"#opers"})
+        self.assertIn("ann", told[0])
+        self.assertIn("192.0.2.70 is on the exempt list", told[0])
+        rows = self.irc.getCallback("OperGuard")._history.events(
+            self.irc.network, self.channel.lower(), 10)
+        self.assertIn("exempt list", rows[-1]["text"])
+
     def test_every_detector_is_off_by_default(self):
         for n in range(30):
             self.assertEqual(self._asked(self._join(f"bot{n}!u@same.example", "*", "x")), [])
