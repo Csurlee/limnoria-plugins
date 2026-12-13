@@ -63,7 +63,8 @@ export class Service {
     const [word, target, option] = text.trim().split(/\s+/);
     if (lower(word ?? "") === "requestop" && target?.startsWith("#")) return this.notice(u.uid, this.requestOp(u.account, target, lower(option ?? "") === "notify"));
     if (lower(word ?? "") === "canfix" && target?.startsWith("#")) return this.canFix(u.account, target).forEach(l => this.notice(u.uid, l));
-    if (!u.oper) return this.notice(u.uid, "Only IRC operators can use that. You can use: canfix #channel, requestop #channel [notify]");
+    const usage = "You can use: canfix #channel, requestop #channel [notify]";
+    if (!u.oper) return this.notice(u.uid, ["score", "fix"].includes(lower(word ?? "")) ? `Only IRC operators can use score and fix. ${usage}` : usage);
     if (!["score", "fix"].includes(lower(word ?? "")) || !target?.startsWith("#"))
       return this.notice(u.uid, "Commands: canfix #channel, requestop #channel [notify], score #channel, fix #channel");
     const c = this.net.channel(target);

@@ -98,6 +98,10 @@ test("commands are for operators only", () => {
   s.score(); s.score(); s.line(deop);
   const ask = (n: number, text: string) => { sent.length = 0; s.line(`:${uid(n)} PRIVMSG ${s.uid} :${text}`); return sent.join("\n"); };
   expect(ask(2, "fix #a")).toContain("Only IRC operators");
+  for (const text of ["help", "hello there"]) {
+    expect(ask(2, text)).toContain("You can use: canfix #channel, requestop #channel [notify]");
+    expect(ask(2, text)).not.toContain("operator");
+  }
   expect(ask(9, "score #a")).toContain("alice 2");
   expect(ask(9, "fix #a")).toContain("Opped 1 in #a");
   s.line(`:001 MODE #a +r`);
