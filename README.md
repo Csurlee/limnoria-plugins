@@ -96,7 +96,10 @@ Detectors: `flood`, `slowFlood`, `repeat`, `slowRepeat`, `massRepeat`, `spread`,
 (different users talking), `repeatChars` (with `repeatCharsRun`) and `mojibake` (with `mojibakeScore`),
 plus `clonePermit` and `defencePermit`. Each `<name>Permit` has a matching `<name>Seconds` window, and
 -1 turns a detector off. In a channel the bot joins by itself (an invite or an attack) it starts watching
-it and switches `raid` and `groupFlood` on, then off again when it leaves.
+it and switches `raid` and `groupFlood` on, then off again when it leaves or shuts down. A group
+flood is answered with a SHUN (the user can stay but cannot speak, `groupFloodShun`), every other
+detector with a GZLINE. Bans and the report to the oper channel go out at once, not behind the
+bot's lookups, and each report shows the user's last two lines and how many users were in the group.
 
 OperGuard needs no other plugin. The full list of features and settings is in
 [OperGuard/README.md](OperGuard/README.md).

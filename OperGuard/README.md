@@ -80,7 +80,7 @@ Four more detectors, all off by default (`-1`), set per channel like the others:
 
 - `raid`: different users joining within `raidSeconds` (15). Counts joins, not lines.
 - `groupFlood`: different users talking within `groupFloodSeconds` (15): a burst
-  from many nicks at once.
+  from many nicks at once. Answered with a SHUN, not a GZLINE (see below).
 - `repeatChars`: lines by one user with a long run of one repeated character, such
   as `aaaaaaaaaaaa`. A run of `repeatCharsRun` (10) or more makes the line count.
 - `mojibake`: lines by one user that look garbled by an encoding mix-up. A line
@@ -90,7 +90,74 @@ In a channel the bot joins by itself, an invite or an attack, it switches on the
 `raid` and `groupFlood` permits, to `raidOnPermit` and `groupFloodOnPermit` (7
 each), but only where the permit was off (-1). Seven means the 8th distinct nick is
 acted on. When the bot leaves or is kicked, it switches off again only what it
-switched on. Setting `raidOnJoin` to False stops the switching.
+switched on. It does the same when it shuts down, before the configuration is
+saved, so a restart never leaves a channel on watch. Setting `raidOnJoin` to False
+stops the switching.
+
+**A group flood gets a SHUN, not a GZLINE.** Many different people talking at once
+can be real users in a lively channel, so the user stays connected but cannot speak
+(`groupFloodShun`, on by default; False gives it a GZLINE like the other detectors).
+The shun lasts `autoBanDuration`, passes the same guards as every automatic ban
+(exempt IPs, ops, voiced and registered users) and the same limit of one ban per IP
+in 60 seconds. `unopershun <ip>` lifts it. Every other detector sends a GZLINE.
+
+## What the oper channel is told
+
+Every automatic ban is one line in `operChannel`, sent at once:
+
+```
+GZLINE *@203.0.113.7 for 10m: ava_m!ava@host, raid in #test (one of 16)
+SHUN *@203.0.113.7 for 10m: ava_m!ava@host, groupFlood in #test (one of 8). Said: "hello" / "hello"
+```
+
+- The command and the banned mask, the length, then nick!user@host, the detector and
+  the channel.
+- `(one of N)`: when a detector caught a group (`raid`, `groupFlood`, the
+  `similar...` detectors), N is how many nicks were in it. It is said once, for that
+  ban only.
+- `Said:` the user's last two lines in that channel from the last 120 seconds, each
+  cut to 50 characters. Control characters (colour, bold, bell, line breaks) are
+  removed, so a line cannot fake a second report line. Join detectors have no lines.
+  The lines are kept in memory only: three per nick, at most 2000 nicks, never written
+  to disk, and forgotten after 120 seconds.
+- A ban that a guard refuses is not a ban line: an exempt address gets
+  "not banning X for D in #channel: reason" once per channel and address in 10
+  minutes.
+- Every ban is also in `chanlog` and in the history database.
+
+## How fast it acts
+
+The bot needs the user's IP, so it sends a WHOIS first. Limnoria sends normal
+messages one per second, so lookups for a big group queue up. Everything that
+decides something goes around that queue: bans (GZLINE, SHUN, KILL, SPAMFILTER and
+their removals) and the report to `operChannel` use the fast queue, which is not
+throttled and does not wait behind lookups.
+
+- The first ban leaves as soon as the first WHOIS answer is in, about one second
+  after the detector fires. On 2026-12-21 a live test with 16 users showed about 20
+  seconds before this change: the ban sat behind 15 lookups.
+- The lookups for the rest of the group go on at one per second. When users share an
+  IP, the first ban closes all their connections, so the later lookups answer
+  "no such nick". Limnoria logs those as "Unhandled error message from server" and
+  that is harmless.
+- Bursts stay small: every ban needs a lookup first, so automatic bans cannot send more
+  than about two fast messages per second.
+
+## Testing it on a real server
+
+Unit tests cannot show speed or queueing; a live test did. Use test users that
+share one IP, so one ban takes them all down.
+
+1. Take the test IP off `exempt`, set `autoBanDuration` to `2m`, and restart the bot
+   (the configuration is saved at shutdown, so edit the file only while it is stopped).
+2. Connect at least 16 users from that IP, joined to one channel the bot is not in. The
+   attack detector needs `attackUsers` (15) new users within `attackSeconds` (30),
+   and nothing is judged in the first 2 minutes after the bot connects. UnrealIRCd
+   throttles reconnects, about 3 new connections a minute per IP, so start them
+   about 20 seconds apart.
+3. Let them join at once, then talk one line each. Watch `operChannel` from a client
+   on another IP.
+4. Restore `exempt` and `autoBanDuration`.
 
 ## Connections, returning bans, floods, campaigns, audit
 
@@ -145,3 +212,8 @@ help text), and the snomask letters.
 
 The numeric for an offline nick (401 and 402 are both handled), the WHOIS rank
 prefixes, and GZLINE/SHUN removal and re-adding.
+
+Seen on a real server on 2026-12-21: a group flood and a raid from 16 users, the
+GZLINE leaving about a second after detection, and the `Said:` part of the report.
+Not yet seen live: the SHUN answer to a group flood, the report arriving at once
+(both covered by unit tests), and the shutdown switch-off.
