@@ -2,6 +2,8 @@
 import difflib
 from collections import deque
 
+from . import mojibake
+
 MAX_KEYS = 2000
 
 
@@ -44,6 +46,30 @@ def is_caps(text, percent, min_length):
     if len(letters) < min_length:
         return False
     return sum(c.isupper() for c in letters) * 100 >= percent * len(letters)
+
+
+def longest_run(text):
+    """Length of the longest run of one repeated character in `text`
+    ("aaaaaaaa" -> 8, "abcabc" -> 1, "" -> 0). Case-SENSITIVE and
+    codepoint-exact: "AaAaAa" is a run of 1, not 6. Port of SpamGuard's
+    longest_char_run, same behaviour, own copy.
+    """
+    longest = run = 0
+    prev = None
+    for ch in text:
+        run = run + 1 if ch == prev else 1
+        prev = ch
+        if run > longest:
+            longest = run
+    return longest
+
+
+def mojibake_score(text):
+    """Score of unlikely character juxtapositions in `text`; > 0 looks like
+    garbled character-encoding. Delegates to this plugin's own port of
+    SpamGuard's mojibake scorer.
+    """
+    return mojibake.mojibake_score(text)
 
 
 def mentions(text, nicks):

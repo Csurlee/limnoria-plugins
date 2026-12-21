@@ -8,14 +8,15 @@ import supybot.ircdb as ircdb
 import supybot.ircmsgs as ircmsgs
 from supybot.test import ChannelPluginTestCase
 
-from . import history
+from . import evasion, history
 
 CFG = conf.supybot.plugins.OperGuard
 
 OPER = "boss!admin@staff.example"
 VICTIM_IP = "192.0.2.50"
 OPER_ONLY = "only IRC operators can use this."
-NOTICED = ("WHOIS", "GZLINE", "SHUN", "KILL", "SAMODE", "PRIVMSG")
+NOTICED = ("WHOIS", "GZLINE", "SHUN", "KILL", "SAMODE", "PRIVMSG",
+           "SPAMFILTER")
 
 
 class OperGuardTestCase(ChannelPluginTestCase):
@@ -559,6 +560,7 @@ class AttackTestCase(Harness, ChannelPluginTestCase):
         self._plugin.do376(self.irc, None)
         self._clock += 200  # past the warm-up after connecting
         self._all()
+        self._own("#raid")  # joining it by myself switches these on: put back
 
     def _all(self):
         out = []
@@ -644,6 +646,153 @@ class AttackTestCase(Harness, ChannelPluginTestCase):
         self.assertNotIn("PART", [m.command for m in self._census(after=300, raid=20)])
         done = self._census(after=301, raid=20)
         self.assertIn("#raid", [m.args[0] for m in done if m.command == "PART"])
+
+    class _Setting:
+        """Stands in for SpamGuard's raidEnabled of one channel."""
+        value = False
+
+        def setValue(self, value):
+            self.value = value
+
+        def __call__(self):
+            return self.value
+
+    def _raid(self, channel="#raid", name="raidEnabled"):
+        if not hasattr(self, "_raids"):
+            self._raids = {}
+            self._plugin._raid_setting = lambda irc, ch, which: self._raids.setdefault(
+                (ch, which), self._Setting())
+        return self._raids.setdefault((channel, name), self._Setting())
+
+    def _forget(self, *channels):
+        """The registry is shared by every test: put these channels back."""
+        for channel in channels:
+            for name in ("unwanted", "invited", "greeted"):
+                self.addCleanup(lambda k=name, c=channel, n=self.irc.network:
+                                self._plugin.setRegistryValue(k, False, c, n))
+            self.addCleanup(lambda c=channel, n=self.irc.network:
+                            conf.supybot.networks.get(n).channels().discard(c))
+
+    def _invite(self, channel="#raid"):
+        self._raid(channel)
+        self._forget(channel)
+        self._own(channel)  # an invite switches my own detectors on: put them back
+        self._set(acceptInvites=True, inviteRegisteredOnly=False, inviteMinUsers=0)
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="INVITE", args=(self.nick, channel),
+                                        prefix="adm!a@admin.example"))
+        self._all()
+
+    def test_raid_detection_is_on_by_default_when_i_join_by_myself(self):
+        self.assertTrue(CFG.raidOnJoin())
+
+    def test_an_accepted_invite_switches_the_raid_detector_on(self):
+        self._raid().setValue(False)
+        self._invite()
+        self.assertTrue(self._raid()())
+
+    def test_an_accepted_invite_switches_spamguard_on_too(self):
+        self._invite()
+        self.assertTrue(self._raid("#raid", "enabled")())
+
+    def _own(self, channel="#raid"):
+        """OperGuard's own raid switches in a channel, put back after the test."""
+        for name, off in (("watch", False), ("raidPermit", -1),
+                          ("groupFloodPermit", -1)):
+            self.addCleanup(lambda k=name, v=off, c=channel, n=self.irc.network:
+                            self._plugin.setRegistryValue(k, v, c, n))
+        self._set(watch=False)  # the harness watches every channel; a bot does not
+        get = lambda name: self._plugin.registryValue(name, channel, self.irc.network)
+        return get
+
+    def _kick_me(self, channel="#raid"):
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="KICK", args=(channel, self.nick),
+                                        prefix="op!o@host.example"))
+        self._all()
+
+    def test_an_accepted_invite_switches_my_own_raid_detectors_on(self):
+        get = self._own()
+        self._invite()
+        self.assertTrue(get("watch"))
+        self.assertEqual(get("raidPermit"), CFG.raidOnPermit())
+        self.assertEqual(get("groupFloodPermit"), CFG.groupFloodOnPermit())
+
+    def test_a_kick_switches_my_own_raid_detectors_off_again(self):
+        get = self._own()
+        self._invite()
+        self._kick_me()
+        self.assertFalse(get("watch"))
+        self.assertEqual(get("raidPermit"), -1)
+        self.assertEqual(get("groupFloodPermit"), -1)
+
+    def test_my_own_raid_detectors_keep_what_the_owner_set(self):
+        get = self._own()
+        self._plugin.setRegistryValue("raidPermit", 3, "#raid", self.irc.network)
+        self._plugin.setRegistryValue("watch", True, "#raid", self.irc.network)
+        self._invite()
+        self.assertEqual(get("raidPermit"), 3)
+        self.assertEqual(get("groupFloodPermit"), CFG.groupFloodOnPermit())
+        self._kick_me()
+        self.assertEqual(get("raidPermit"), 3)
+        self.assertTrue(get("watch"))
+        self.assertEqual(get("groupFloodPermit"), -1)
+
+    def test_raid_on_join_off_leaves_my_own_detectors_alone(self):
+        get = self._own()
+        self._set(raidOnJoin=False)
+        self._invite()
+        self.assertEqual(get("raidPermit"), -1)
+        self.assertFalse(get("watch"))
+
+    def test_a_channel_with_spamguard_already_on_keeps_it_after_a_kick(self):
+        self._raid("#raid", "enabled").setValue(True)
+        self._invite()
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="KICK", args=("#raid", self.nick),
+                                        prefix="op!o@host.example"))
+        self._all()
+        self.assertTrue(self._raid("#raid", "enabled")())
+        self.assertFalse(self._raid()())
+
+    def test_defending_a_channel_switches_the_raid_detector_on(self):
+        self._raid().setValue(False)
+        self._forget("#raid")
+        self._attack()
+        self.assertTrue(self._raid()())
+
+    def test_with_raid_on_join_off_the_setting_is_left_alone(self):
+        self._set(raidOnJoin=False)
+        self._raid().setValue(False)
+        self._invite()
+        self._attack()
+        self.assertFalse(self._raid()())
+
+    def test_a_channel_i_did_not_join_by_myself_keeps_its_raid_setting(self):
+        self._forget("#home")
+        self._raid("#home").setValue(True)
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="KICK", args=("#home", self.nick),
+                                        prefix="op!o@host.example"))
+        self._all()
+        self.assertTrue(self._raid("#home")())
+
+    def test_a_kick_switches_the_raid_detector_off_again(self):
+        self._invite()
+        self.assertTrue(self._raid()())
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="KICK", args=("#raid", self.nick),
+                                        prefix="op!o@host.example"))
+        self._all()
+        self.assertFalse(self._raid()())
+        self.assertFalse(self._raid("#raid", "enabled")())
+
+    def test_leaving_a_quiet_channel_switches_the_raid_detector_off_again(self):
+        self._raid().setValue(False)
+        self._forget("#raid")
+        self._attack()
+        self.irc.feedMsg(ircmsgs.join("#raid", prefix=self.prefix))
+        self._all()
+        self.assertTrue(self._raid()())
+        self._census(after=300, raid=20)
+        self.assertTrue(self._raid()())  # not quiet for long enough yet
+        self._census(after=301, raid=20)
+        self.assertFalse(self._raid()())
 
     def test_an_invite_waiting_for_its_list_is_not_answered_by_mine(self):
         self._set(acceptInvites=True, inviteRegisteredOnly=True)
@@ -1060,6 +1209,69 @@ class DetectorTestCase(Harness, ChannelPluginTestCase):
             self.assertEqual([a[0] for a in said], [to])
 
 
+class StandaloneTestCase(Harness, ChannelPluginTestCase):
+    """The detectors that used to need SpamGuard. Only OperGuard is loaded."""
+    plugins = ("OperGuard",)
+
+    def _raiders(self, count):
+        return [lambda i=i: self._join(f"r{i}!u@h{i}.example") for i in range(count)]
+
+    def test_only_operguard_is_loaded(self):
+        self.assertIsNone(self.irc.getCallback("SpamGuard"))
+        self.assertIsNone(self.irc.getCallback("Shild"))
+
+    def test_raid(self):
+        self._set(raidPermit=2)
+        self._fires(self._raiders(3), who=("r0", "r1", "r2"))
+
+    def test_raid_counts_different_nicks_only(self):
+        self._set(raidPermit=2)
+        for _ in range(6):
+            self.assertEqual(self._asked(self._join("r0!u@h0.example")), [])
+
+    def test_raid_window_expires(self):
+        self._set(raidPermit=2, raidSeconds=10)
+        self._raiders(2)[0]()
+        self._raiders(2)[1]()
+        self._clock += 11
+        self.assertEqual(self._asked(self._join("r9!u@h9.example")), [])
+
+    def test_group_flood(self):
+        self._set(groupFloodPermit=2)
+        self._fires([lambda n=n: self._say("hello", prefix=f"{n}!u@{n}.example")
+                     for n in ("ann", "bob", "cat")], who=("ann", "bob", "cat"))
+
+    def test_group_flood_counts_different_nicks_only(self):
+        self._set(groupFloodPermit=2)
+        for _ in range(6):
+            self.assertEqual(self._asked(self._say("hello")), [])
+
+    def test_repeat_chars(self):
+        self._set(repeatCharsPermit=0, repeatCharsRun=10)
+        self.assertEqual(self._asked(self._say("aaaaaaaaa")), [])
+        self.assertEqual(self._asked(self._say("aaaaaaaaaa")), ["spam"])
+
+    def test_mojibake(self):
+        self._set(mojibakePermit=0, mojibakeScore=2)
+        self.assertEqual(self._asked(self._say("Café résumé naïve")), [])
+        garbled = "â€œhelloâ€\x9d â€œhelloâ€\x9d"
+        self.assertEqual(self._asked(self._say(garbled)), ["spam"])
+
+    def test_the_new_detectors_are_off_by_default(self):
+        for name in ("raid", "groupFlood", "repeatChars", "mojibake"):
+            self.assertEqual(self.irc.getCallback("OperGuard").registryValue(
+                name + "Permit", self.channel, self.irc.network), -1)
+        for _ in range(12):
+            self.assertEqual(self._asked(self._join("x%d!u@x.example" % _)), [])
+            self.assertEqual(self._asked(self._say("aaaaaaaaaaaaaaaaaaaa")), [])
+
+    def test_a_raider_who_is_logged_in_is_not_banned(self):
+        self._set(raidPermit=1)
+        self._join("r0!u@h0.example")
+        self.assertEqual(self._asked(self._join("r1!u@h1.example")), ["r0", "r1"])
+        self.assertEqual(self._bans(self._answer("r0", registered=True)), [])
+
+
 class HistoryTestCase(Harness, ChannelPluginTestCase):
     plugins = ("OperGuard",)
 
@@ -1291,3 +1503,390 @@ class HistoryTestCase(Harness, ChannelPluginTestCase):
                   botAccounts=[f"{self.irc.network}/roboacct=robot"])
         self.assertEqual(self._asked(self._say("a", tags={"account": "roboacct"})), [])
         self.assertEqual(self._asked(self._say("a", tags={"account": "other"})), ["spam"])
+
+
+class NetworkTestCase(Harness, ChannelPluginTestCase):
+    """What only an opered bot can see: connections, bans that come back,
+    subnet floods, spam campaigns, spamfilters and what other opers do."""
+    plugins = ("OperGuard",)
+
+    _as_boss = HistoryTestCase._as_boss
+    _replies = HistoryTestCase._replies
+
+    def _notice(self, text, prefix="irc.example"):
+        self.irc.feedMsg(ircmsgs.IrcMsg(command="NOTICE", prefix=prefix,
+                                        args=(self.nick, text)))
+        return self._drain()
+
+    def _connect(self, nick, user="u", ip="8.8.8.1", extra="", prefix="irc.example"):
+        return self._notice(
+            "\x0314connect.LOCAL_CLIENT_CONNECT \x0303[info]\x03 Client connecting: "
+            "%s (%s@host.example) [%s] [class: clients]%s" % (nick, user, ip, extra),
+            prefix)
+
+    def _said(self, msgs):
+        return " | ".join(m.args[1] for m in msgs if m.command == "PRIVMSG")
+
+    def _kept(self, nick=None):
+        sql = "SELECT * FROM connects" + (" WHERE nick=?" if nick else "")
+        return self._plugin._history.db.execute(
+            sql, (nick,) if nick else ()).fetchall()
+
+    def _ban_entry(self, nick="badnick", ip="8.8.8.1", ident="evil"):
+        """A ban that is on record, and the connection it came from."""
+        net = self.irc.network
+        info = {"nick": nick, "user": ident, "host": "host.example", "ip": ip,
+                "account": ""}
+        self._plugin._history.add_connect(net, info, evasion.subnet(ip), self._clock)
+        return self._plugin._history.add(net, "GZLINE", "*@" + ip, nick, self.channel,
+                                         "flood", "flood in " + self.channel,
+                                         self._clock + 3600, self._clock)
+
+    def _modes(self):
+        out = []
+        while (m := self.irc.takeMsg()) is not None:
+            if m.command == "MODE" and m.args[0] == self.irc.nick:
+                out.append(m.args)
+        return out
+
+    # ---- F26: the connect log ----
+
+    def test_a_connect_notice_is_kept(self):
+        self._set(evasionAction="report")
+        self._connect("bob", "bobby", "8.8.8.9", " [account: bobacct]")
+        [row] = self._kept("bob")
+        self.assertEqual((row["user"], row["host"], row["ip"], row["account"],
+                          row["subnet"], row["time"]),
+                         ("bobby", "host.example", "8.8.8.9", "bobacct",
+                          "8.8.8.0/24", 1000.0))
+
+    def test_connections_are_kept_for_the_set_days_only(self):
+        self._set(evasionAction="report", connectKeepDays=1)
+        self._connect("old", "u", "8.8.8.9")
+        self._clock += 2 * 86400
+        self._connect("new", "u", "8.8.8.10")
+        self.assertEqual([r["nick"] for r in self._kept()], ["new"])
+
+    def test_nothing_is_kept_when_every_connect_feature_is_off(self):
+        self._connect("bob", "u", "8.8.8.9")
+        self.assertEqual(self._kept(), [])
+        self._set(proxyCheck=False)
+        self._connect("bob", "u", "8.8.8.9")
+        self.assertEqual(self._kept(), [])
+
+    def test_a_line_shaped_like_a_notice_from_a_user_is_not_read(self):
+        self._set(evasionAction="report", subnetPermit=0)
+        said = self._connect("bob", "u", "8.8.8.9", prefix="liar!u@h.example")
+        self.assertEqual((self._kept(), self._said(said)), ([], ""))
+
+    def test_the_connect_snomask_is_asked_for_only_when_a_feature_needs_it(self):
+        self._drain()
+        self.irc.feedMsg(ircmsgs.join("#opers", prefix=self.irc.prefix))
+        self.assertEqual(self._modes(), [])
+        self._set(evasionAction="report")
+        self.irc.feedMsg(ircmsgs.join("#opers", prefix=self.irc.prefix))
+        self.assertEqual(self._modes(), [(self.irc.nick, "+s", "+c")])
+        self._set(audit=True)
+        self.irc.feedMsg(ircmsgs.join("#opers", prefix=self.irc.prefix))
+        self.assertEqual(self._modes(), [(self.irc.nick, "+s", "+cbkOsS")])
+
+    # ---- F27: a banned user comes back ----
+
+    def _comes_back(self, nick, user, ip="8.8.8.77", **setting):
+        self._set(evasionAction="report", **setting)
+        self._ban_entry()
+        self._drain()
+        return self._connect(nick, user, ip)
+
+    def test_same_ident_in_the_subnet_of_a_ban_is_reported(self):
+        said = self._said(self._comes_back("fresh", "evil"))
+        self.assertIn("ban evasion", said)
+        self.assertIn("fresh", said)
+        self.assertIn("#1", said)
+        self.assertIn("same ident evil", said)
+
+    def test_a_like_nick_in_the_subnet_of_a_ban_is_reported(self):
+        said = self._said(self._comes_back("badnick2", "other"))
+        self.assertIn("ban evasion", said)
+        self.assertIn("nick like badnick", said)
+
+    def test_the_subnet_alone_is_no_match(self):
+        self.assertEqual(self._said(self._comes_back("zzzzzz", "other")), "")
+
+    def test_a_generic_ident_alone_is_no_match(self):
+        self._set(evasionAction="report")
+        self._ban_entry(ident="user")
+        self._drain()
+        self.assertEqual(self._said(self._connect("zzzzzz", "user", "8.8.8.77")), "")
+
+    def test_a_like_nick_in_another_subnet_is_no_match(self):
+        self.assertEqual(
+            self._said(self._comes_back("badnick2", "evil", ip="9.9.9.9")), "")
+
+    def test_a_ban_an_operator_lifted_is_no_match(self):
+        self._set(evasionAction="report")
+        self._ban_entry()
+        self._plugin._history.lift(self.irc.network, "GZLINE", "*@8.8.8.1", "boss",
+                                   self._clock)
+        self.assertEqual(self._said(self._connect("badnick2", "evil", "8.8.8.77")), "")
+
+    def test_an_old_ban_is_no_match(self):
+        self._set(evasionAction="report", evasionDays=30)
+        self._ban_entry()
+        self._clock += 31 * 86400
+        self.assertEqual(self._said(self._connect("badnick2", "evil", "8.8.8.77")), "")
+
+    def test_ban_bans_the_new_ip_only_and_through_the_guards(self):
+        self._set(evasionAction="ban")
+        self._ban_entry()
+        self._drain()
+        self.assertEqual(self._asked(self._connect("fresh", "evil", "8.8.8.77")),
+                         ["fresh"])
+        done = self._answer("fresh", ip="8.8.8.77")
+        self.assertEqual(self._bans(done), [("*@8.8.8.77", "1h", "ban evasion of #1")])
+
+    def test_ban_refuses_an_operator_and_an_exempt_address(self):
+        self._set(evasionAction="ban")
+        self._ban_entry()
+        self._drain()
+        self._connect("fresh", "evil", "8.8.8.77")
+        self.assertEqual(self._bans(self._answer("fresh", ip="8.8.8.77", oper=True)), [])
+        self._set(exempt=["8.8.8.77"])
+        self.assertEqual(self._asked(self._connect("again", "evil", "8.8.8.77")), [])
+
+    def test_evasion_is_off_by_default(self):
+        self.assertEqual(CFG.evasionAction(), "off")
+        self._ban_entry()
+        self._drain()
+        self.assertEqual(self._connect("fresh", "evil", "8.8.8.77"), [])
+
+    # ---- F28: many IPs of one subnet connect ----
+
+    def _wave(self, *last_octets, base="8.8.8.", **kw):
+        out = []
+        for octet in last_octets:
+            out = self._connect("n%s" % octet, "u", base + str(octet), **kw)
+        return out
+
+    def test_a_subnet_flood_is_reported_once(self):
+        self._set(subnetPermit=2)
+        self.assertEqual(self._said(self._wave(1, 2)), "")
+        said = self._said(self._wave(3))
+        self.assertIn("subnet flood", said)
+        self.assertIn("8.8.8.0/24", said)
+        self.assertEqual(self._said(self._wave(4)), "")
+
+    def test_the_window_ends(self):
+        self._set(subnetPermit=2, subnetSeconds=60)
+        self._wave(1, 2)
+        self._clock += 61
+        self.assertEqual(self._said(self._wave(3)), "")
+
+    def test_subnet_ban_is_one_entry_for_the_whole_subnet(self):
+        self._set(subnetPermit=2, subnetAction="ban")
+        done = self._wave(1, 2, 3)
+        self.assertEqual(self._bans(done), [("*@8.8.8.0/24", "15m",
+                                            "connect flood from 8.8.8.0/24")])
+        rows = self._plugin._history.db.execute(
+            "SELECT * FROM entries WHERE type='GZLINE'").fetchall()
+        self.assertEqual([r["mask"] for r in rows], ["*@8.8.8.0/24"])
+
+    def test_subnet_ban_waits_for_an_exempt_address_in_it(self):
+        self._set(subnetPermit=2, subnetAction="ban", exempt=["8.8.8.200"])
+        done = self._wave(1, 2, 3)
+        self.assertEqual(self._bans(done), [])
+        self.assertIn("subnet flood", self._said(done))
+
+    def test_subnet_ipv6_uses_64(self):
+        self._set(subnetPermit=2)
+        said = ""
+        for n in (1, 2, 3):
+            said = self._said(self._connect("v%d" % n, "u", "2001:4860:4860::%d" % n))
+        self.assertIn("2001:4860:4860::/64", said)
+
+    def test_the_same_ip_counts_once(self):
+        self._set(subnetPermit=1)
+        for _ in range(5):
+            self.assertEqual(self._said(self._connect("same", "u", "8.8.8.5")), "")
+
+    def test_private_exempt_and_logged_in_clients_are_not_counted(self):
+        self._set(subnetPermit=1, exempt=["8.8.8.0/25"])
+        self.assertEqual(self._said(self._wave(1, 2, 3, 4)), "")
+        self.assertEqual(self._said(self._wave(1, 2, 3, base="10.0.0.")), "")
+        self.assertEqual(self._said(self._wave(200, 201, 202,
+                                               extra=" [account: someone]")), "")
+
+    def test_the_subnet_flood_is_off_by_default(self):
+        self.assertEqual(CFG.subnetPermit(), -1)
+        self._set(evasionAction="report")
+        self.assertEqual(self._said(self._wave(1, 2, 3, 4, 5)), "")
+
+    # ---- F29: one spam line from many hosts in many channels ----
+
+    TEXT = "buy cheap watches today at example dot shop now"
+
+    def _spam(self, nick, channel):
+        return self._say(self.TEXT, prefix="%s!u@%s.example" % (nick, nick),
+                         channel=channel)
+
+    def _two_channels(self, **setting):
+        self._set(campaignPermit=2, **setting)
+        CFG.watch.get("#two").setValue(True)
+        self.addCleanup(CFG.watch.get("#two").setValue, False)
+
+    def test_a_campaign_across_channels_bans_every_host_once(self):
+        self._two_channels()
+        self.assertEqual(self._asked(self._spam("a", self.channel)), [])
+        self.assertEqual(self._asked(self._spam("b", "#two")), [])
+        self.assertEqual(self._asked(self._spam("c", self.channel)), ["a", "b", "c"])
+
+    def test_one_channel_is_no_campaign(self):
+        self._two_channels()
+        for nick in "abc":
+            self.assertEqual(self._asked(self._spam(nick, self.channel)), [])
+
+    def test_one_host_is_the_spread_detectors_job(self):
+        self._two_channels()
+        for channel in (self.channel, "#two") * 3:
+            self.assertEqual(self._asked(self._say(
+                self.TEXT, prefix="a!u@a.example", channel=channel)), [])
+
+    def test_an_unwatched_channel_is_not_counted(self):
+        self._two_channels()
+        CFG.watch.get("#two").setValue(False)
+        for nick, channel in (("a", self.channel), ("b", "#two"), ("c", "#two")):
+            self.assertEqual(self._asked(self._spam(nick, channel)), [])
+
+    def test_campaigns_are_off_by_default_and_the_window_ends(self):
+        self.assertEqual(CFG.campaignPermit(), -1)
+        for nick, channel in (("a", self.channel), ("b", "#two"), ("c", self.channel)):
+            self.assertEqual(self._asked(self._spam(nick, channel)), [])
+        self._two_channels(campaignSeconds=60)
+        self._spam("a", self.channel)
+        self._spam("b", "#two")
+        self._clock += 61
+        self.assertEqual(self._asked(self._spam("c", self.channel)), [])
+
+    # ---- F30: its text becomes a spamfilter ----
+
+    def _campaign(self, **setting):
+        self._two_channels(**setting)
+        self._spam("a", self.channel)
+        self._spam("b", "#two")
+        return self._spam("c", self.channel)
+
+    def test_the_default_only_suggests_the_filter(self):
+        done = self._campaign()
+        self.assertEqual([m for m in done if m.command == "SPAMFILTER"], [])
+        self.assertIn("SPAMFILTER add -simple cpnN block - - " + self.TEXT,
+                      self._said(done))
+
+    def test_add_sends_the_filter_once_an_hour(self):
+        done = self._campaign(spamfilterAction="add")
+        self.assertEqual([m.args for m in done if m.command == "SPAMFILTER"],
+                         [("add", "-simple", "cpnN", "block", "-", "-", self.TEXT)])
+        for nick in "def":
+            done = self._spam(nick, self.channel if nick != "e" else "#two")
+        self.assertEqual([m for m in done if m.command == "SPAMFILTER"], [])
+
+    def test_off_says_nothing_about_a_filter(self):
+        self.assertNotIn("SPAMFILTER", self._said(self._campaign(spamfilterAction="off")))
+
+    def test_unsafe_text_never_becomes_a_filter(self):
+        for text in ("short", "x" * 201, "buy now at example dot shop *", "is it? yes it is truly",
+                     "bell\x07 here and then some more text"):
+            self.assertIsNone(evasion.spamfilter_args(text, 20), text)
+        self.assertEqual(evasion.spamfilter_args("buy cheap watches today now", 20)[3],
+                         "block")
+
+    # ---- F31: what other operators do ----
+
+    def test_an_oper_up_is_kept_and_reported(self):
+        self._set(audit=True)
+        said = self._said(self._notice(
+            "boss!admin@staff.example is now an IRC Operator [oper-block: boss]"))
+        self.assertIn("is now an IRC Operator", said)
+        self.assertEqual(
+            [r["kind"] for r in self._plugin._history.db.execute("SELECT * FROM audit")],
+            ["oper"])
+
+    def test_an_unknown_oper_block_is_flagged_only_when_the_list_is_set(self):
+        self._set(audit=True)
+        up = "x!u@h.example is now an IRC Operator [oper-block: intruder]"
+        self.assertNotIn("unknown operator", self._said(self._notice(up)))
+        self._set(auditOpers=["boss"])
+        self.assertIn("unknown operator", self._said(self._notice(up)))
+        self.assertNotIn("unknown operator", self._said(self._notice(
+            "boss!admin@staff.example is now an IRC Operator [oper-block: boss]")))
+
+    def test_kills_bans_and_spamfilters_are_kept(self):
+        self._set(audit=True)
+        for text, kind in (("Received KILL message for victim!u@h.example. Path: x "
+                            "(spam)", "kill"),
+                           ("boss added a Global Z-Line for *@8.8.8.8", "ban"),
+                           ("Spamfilter hit: bad!u@h matches filter x", "spamfilter")):
+            self.assertNotEqual(self._said(self._notice(text)), "", text)
+            self.assertEqual(self._plugin._history.audit(self.irc.network, 1)[0]["kind"],
+                             kind)
+
+    def test_my_own_action_is_kept_but_not_reported(self):
+        self._set(audit=True)
+        said = self._said(self._notice(
+            "%s added a Global Z-Line for *@8.8.8.8" % self.irc.nick))
+        self.assertEqual(said, "")
+        self.assertEqual(len(self._plugin._history.audit(self.irc.network, 5)), 1)
+
+    def test_audit_is_off_by_default_and_ignores_a_user_notice(self):
+        up = "boss!admin@staff.example is now an IRC Operator [oper-block: boss]"
+        self.assertEqual(self._said(self._notice(up)), "")
+        self._set(audit=True)
+        self.assertEqual(self._said(self._notice(up, prefix="liar!u@h.example")), "")
+        self.assertEqual(self._plugin._history.audit(self.irc.network, 5), [])
+
+    def test_operaudit_shows_an_oper_the_newest_entries_privately(self):
+        self._set(audit=True, operChannel="")
+        self._notice("boss added a Global Z-Line for *@8.8.8.8")
+        self._notice("boss added a Global Z-Line for *@8.8.4.4")
+        said = self._replies("operaudit 5")
+        self.assertEqual(len(said), 2)
+        self.assertIn("8.8.4.4", said[1])
+
+    def test_operaudit_is_for_opers(self):
+        self._say("operaudit", prefix="nobody!u@h.example", channel=self.nick)
+        self._numeric("311", "nobody", "u", "h.example", "*", "r")
+        self._numeric("318", "nobody", "End of /WHOIS list.")
+        self.assertIn(OPER_ONLY, self._said(self._drain()))
+
+    def test_operwho_shows_others_on_the_ip_and_subnet_and_their_bans(self):
+        net = self.irc.network
+        history = self._plugin._history
+        for nick, user, ip, account in (("bob", "evil", "8.8.8.1", ""),
+                                        ("alice", "al", "8.8.8.2", "aliceacct"),
+                                        ("far", "u", "9.9.9.9", "")):
+            history.add_connect(net, {"nick": nick, "user": user, "host": "h.example",
+                                      "ip": ip, "account": account},
+                                evasion.subnet(ip), self._clock)
+        self._ban_entry("bob", "8.8.8.1")
+        said = " | ".join(self._replies("operwho bob"))
+        self.assertIn("alice", said)
+        self.assertIn("aliceacct", said)
+        self.assertIn("8.8.8.2", said)
+        self.assertIn("#1", said)
+        self.assertNotIn("far", said)
+        self.assertIn("alice", " | ".join(self._replies("operwho 8.8.8.2")))
+
+    def test_operwho_for_a_stranger_and_for_non_opers(self):
+        self.assertIn("never seen", " | ".join(self._replies("operwho ghost")))
+        self._say("operwho bob", prefix="nobody!u@h.example", channel=self.nick)
+        self._numeric("311", "nobody", "u", "h.example", "*", "r")
+        self._numeric("318", "nobody", "End of /WHOIS list.")
+        self.assertIn(OPER_ONLY, self._said(self._drain()))
+
+    def test_an_answer_with_addresses_stays_out_of_a_public_channel(self):
+        self._plugin._history.add_connect(
+            self.irc.network, {"nick": "bob", "user": "u", "host": "h.example",
+                               "ip": "8.8.8.1", "account": ""},
+            evasion.subnet("8.8.8.1"), self._clock)
+        out = self._as_boss("operwho bob", channel=self.channel)
+        public = [m for m in out if m.command == "PRIVMSG" and m.args[0] == self.channel]
+        self.assertEqual(public, [])

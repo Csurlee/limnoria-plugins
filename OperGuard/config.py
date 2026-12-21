@@ -37,6 +37,17 @@ conf.registerGlobalValue(OperGuard, "botAccounts",
 conf.registerGlobalValue(OperGuard, "acceptInvites",
     registry.Boolean(False, """Join any channel anyone invites the bot to, on
     the listed networks, and report it to operChannel."""))
+conf.registerGlobalValue(OperGuard, "raidOnJoin",
+    registry.Boolean(True, """In a channel I join by myself, because of an invite
+    or an attack, watch it and switch on my raid and group flood detectors (and
+    SpamGuard's switch and raid detector, if SpamGuard is loaded). I switch off
+    again what I switched on when I leave or am kicked."""))
+conf.registerGlobalValue(OperGuard, "raidOnPermit",
+    registry.Integer(7, """The raid permit I set in a channel I join by myself,
+    if it was off."""))
+conf.registerGlobalValue(OperGuard, "groupFloodOnPermit",
+    registry.Integer(7, """The group flood permit I set in a channel I join by
+    myself, if it was off."""))
 conf.registerGlobalValue(OperGuard, "inviteRegisteredOnly",
     registry.Boolean(False, """Accept an invite only to a channel registered
     with services (mode +r)."""))
@@ -104,6 +115,10 @@ DETECTORS = {
     "similarHost": (30, "joining users with the same host"),
     "similarName": (30, "joining users with similar real names"),
     "lethal": (60, "lines by one user that match lethalPatterns (0: one line)"),
+    "raid": (15, "different users joining"),
+    "groupFlood": (15, "different users talking"),
+    "repeatChars": (30, "lines by one user with a long run of one repeated character"),
+    "mojibake": (30, "garbled-encoding lines by one user"),
 }
 
 for _name, (_seconds, _what) in DETECTORS.items():
@@ -129,6 +144,12 @@ conf.registerChannelValue(OperGuard, "capsPercent",
     a capitals line."""))
 conf.registerChannelValue(OperGuard, "capsMinLength",
     registry.PositiveInteger(10, """Fewest letters before capitals are judged."""))
+conf.registerChannelValue(OperGuard, "repeatCharsRun",
+    registry.PositiveInteger(10, """Length of one repeated character in a row
+    that makes a line a repeated-characters line."""))
+conf.registerChannelValue(OperGuard, "mojibakeScore",
+    registry.PositiveInteger(2, """Garbled-encoding score at which a line counts
+    as mojibake."""))
 conf.registerChannelValue(OperGuard, "highlightNicks",
     registry.PositiveInteger(5, """Nicks named in one line that make it a
     highlight line."""))
@@ -151,3 +172,68 @@ conf.registerChannelValue(OperGuard, "defenceDuration",
     registry.PositiveInteger(600, """How long defence mode lasts."""))
 conf.registerChannelValue(OperGuard, "defenceReduction",
     registry.PositiveInteger(1, """How much every permit drops in defence mode."""))
+
+
+class EvasionAction(registry.OnlySomeStrings):
+    validStrings = ("off", "report", "ban")
+
+
+class SubnetAction(registry.OnlySomeStrings):
+    validStrings = ("report", "ban")
+
+
+class SpamfilterAction(registry.OnlySomeStrings):
+    validStrings = ("off", "suggest", "add")
+
+
+# --- connect-based features: they read the server's connect notices ---
+
+conf.registerGlobalValue(OperGuard, "connectKeepDays",
+    registry.Integer(14, """Keep the log of connections this many days. -1 keeps
+    it for ever. Only written when a connect-based feature is on."""))
+conf.registerGlobalValue(OperGuard, "evasionAction",
+    EvasionAction("off", """Ban evasion: a
+    new connection from the subnet of a recent ban, with the same ident or a
+    like nick. report tells operChannel, ban also bans the new IP."""))
+conf.registerGlobalValue(OperGuard, "evasionDays",
+    registry.PositiveInteger(30, """How many days back a ban counts for evasion."""))
+conf.registerGlobalValue(OperGuard, "evasionSimilarity",
+    registry.PositiveInteger(80, """Percent two nicks must match to be alike."""))
+conf.registerGlobalValue(OperGuard, "subnetPermit",
+    registry.Integer(-1, """Most different IPs of one /24 (IPv6: /64) that may
+    connect within subnetSeconds; one more is a flood. -1 turns it off."""))
+conf.registerGlobalValue(OperGuard, "subnetSeconds",
+    registry.PositiveInteger(60, """Window for subnetPermit."""))
+conf.registerGlobalValue(OperGuard, "subnetAction",
+    SubnetAction("report", """report tells
+    operChannel; ban also bans the whole subnet for subnetBanDuration."""))
+conf.registerGlobalValue(OperGuard, "subnetBanDuration",
+    registry.String("15m", """Length of a subnet ban."""))
+
+# --- a spam campaign across channels ---
+
+conf.registerGlobalValue(OperGuard, "campaignPermit",
+    registry.Integer(-1, """Most different hosts that may send a similar line
+    within campaignSeconds; one more is a campaign and each is banned. -1 turns
+    it off."""))
+conf.registerGlobalValue(OperGuard, "campaignSeconds",
+    registry.PositiveInteger(120, """Window for campaignPermit."""))
+conf.registerGlobalValue(OperGuard, "campaignChannels",
+    registry.PositiveInteger(2, """Fewest watched channels the lines must come
+    from."""))
+conf.registerGlobalValue(OperGuard, "spamfilterAction",
+    SpamfilterAction("suggest", """What a
+    campaign's text becomes: suggest reports the SPAMFILTER line to operChannel,
+    add also sends it (a blocking filter for the network)."""))
+conf.registerGlobalValue(OperGuard, "spamfilterMinLength",
+    registry.PositiveInteger(20, """Shorter campaign texts never become a
+    spamfilter."""))
+
+# --- the oper audit ---
+
+conf.registerGlobalValue(OperGuard, "audit",
+    registry.Boolean(False, """Keep and report the server's notices about
+    operators joining, kills, server bans and spamfilters."""))
+conf.registerGlobalValue(OperGuard, "auditOpers",
+    registry.SpaceSeparatedListOfStrings([], """Oper blocks that are expected.
+    An oper-up of any other block is reported as unknown. Empty: not checked."""))

@@ -92,8 +92,14 @@ config plugins.OperGuard.autoBanDuration 10m
 
 Detectors: `flood`, `slowFlood`, `repeat`, `slowRepeat`, `massRepeat`, `spread`, `caps`,
 `highlight`, `ctcp`, `notice`, `cycle`, `nickChange`, `joinSayLeave`, `similarNick`, `similarHost`,
-`similarName`, `lethal` (with `lethalPatterns`), plus `clonePermit` and `defencePermit`. Each
-`<name>Permit` has a matching `<name>Seconds` window.
+`similarName`, `lethal` (with `lethalPatterns`), `raid` (different users joining), `groupFlood`
+(different users talking), `repeatChars` (with `repeatCharsRun`) and `mojibake` (with `mojibakeScore`),
+plus `clonePermit` and `defencePermit`. Each `<name>Permit` has a matching `<name>Seconds` window, and
+-1 turns a detector off. In a channel the bot joins by itself (an invite or an attack) it starts watching
+it and switches `raid` and `groupFlood` on, then off again when it leaves.
+
+OperGuard needs no other plugin. The full list of features and settings is in
+[OperGuard/README.md](OperGuard/README.md).
 
 Never judged: IRC operators, services, the bot, exempt IPs, channel ops and above, and by default
 registered and voiced users. Start with long windows or short bans and watch the oper channel.

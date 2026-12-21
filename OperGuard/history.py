@@ -36,6 +36,17 @@ class History:
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS chanlog (network TEXT, time REAL,"
                 " channel TEXT, text TEXT)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS connects (network TEXT, time REAL,"
+                " nick TEXT, user TEXT, host TEXT, ip TEXT, subnet TEXT,"
+                " account TEXT)")
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS connects_ip ON connects (network, ip)")
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS connects_subnet ON connects (network, subnet)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS audit (network TEXT, time REAL,"
+                " kind TEXT, text TEXT)")
 
     def close(self):
         self.db.close()
@@ -103,6 +114,7 @@ class History:
                     " (SELECT id FROM entries WHERE lifted_at<=?)", (old,))
                 self.db.execute("DELETE FROM entries WHERE lifted_at<=?", (old,))
                 self.db.execute("DELETE FROM chanlog WHERE time<=?", (old,))
+                self.db.execute("DELETE FROM audit WHERE time<=?", (old,))
 
     def get(self, network, ident):
         return self.db.execute("SELECT * FROM entries WHERE network=? AND id=?",
@@ -131,3 +143,61 @@ class History:
     def notes(self, ident):
         return self.db.execute("SELECT * FROM notes WHERE entry=? ORDER BY time",
                                (ident,)).fetchall()
+
+    # --- the connect log ---
+
+    def add_connect(self, network, info, subnet, now):
+        with self.db:
+            self.db.execute("INSERT INTO connects VALUES (?,?,?,?,?,?,?,?)",
+                            (network, now, info["nick"], info["user"], info["host"],
+                             info["ip"], subnet, info["account"]))
+
+    def sweep_connects(self, now, days):
+        if days >= 0:
+            with self.db:
+                self.db.execute("DELETE FROM connects WHERE time<=?",
+                                (now - days * 86400,))
+
+    def last_connect(self, network, ip, before):
+        """The newest connection from this IP at or before a time, or None."""
+        return self.db.execute(
+            "SELECT * FROM connects WHERE network=? AND ip=? AND time<=?"
+            " ORDER BY time DESC LIMIT 1", (network, ip, before)).fetchone()
+
+    def connects_of(self, network, nick):
+        """Connections under this nick, newest first."""
+        return self.db.execute(
+            "SELECT * FROM connects WHERE network=? AND nick=? COLLATE NOCASE"
+            " ORDER BY time DESC LIMIT 20", (network, nick)).fetchall()
+
+    def connects_near(self, network, ip, subnet):
+        """Connections from this IP or its subnet, newest first."""
+        return self.db.execute(
+            "SELECT * FROM connects WHERE network=? AND (ip=? OR subnet=?)"
+            " ORDER BY time DESC LIMIT 200", (network, ip, subnet)).fetchall()
+
+    def recent_bans(self, network, since):
+        """GZLINE entries made since a time that no operator lifted by hand."""
+        return self.db.execute(
+            "SELECT * FROM entries WHERE network=? AND type='GZLINE' AND time>=?"
+            " AND (lifted_by IS NULL OR lifted_by IN ('expired','replaced'))"
+            " ORDER BY id DESC", (network, since)).fetchall()
+
+    def bans_of_ip(self, network, ip):
+        return self.db.execute(
+            "SELECT * FROM entries WHERE network=? AND mask=? ORDER BY id DESC"
+            " LIMIT 5", (network, "*@" + ip)).fetchall()
+
+    # --- the oper audit ---
+
+    def add_audit(self, network, kind, text, now):
+        with self.db:
+            self.db.execute("INSERT INTO audit VALUES (?,?,?,?)",
+                            (network, now, kind, text))
+
+    def audit(self, network, limit):
+        """The newest audit entries, oldest first."""
+        rows = self.db.execute(
+            "SELECT time, kind, text FROM audit WHERE network=?"
+            " ORDER BY time DESC, rowid DESC LIMIT ?", (network, limit)).fetchall()
+        return rows[::-1]

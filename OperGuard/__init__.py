@@ -11,10 +11,12 @@ __contributors__ = {}
 __url__ = ""
 
 from . import detect
+from . import evasion
 from . import history
 from . import config
 from . import plugin
 reload(detect)
+reload(evasion)
 reload(history)
 reload(plugin)
 

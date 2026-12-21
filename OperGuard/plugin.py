@@ -8,12 +8,10 @@ import time
 from supybot import callbacks, conf, ircdb, ircmsgs, ircutils, log, schedule, world
 from supybot.commands import optional, wrap
 
-from . import detect, history
+from . import detect, evasion, history
 
 DURATION = re.compile(r"^[1-9]\d{0,3}[mhdw]$")
 RANKS = "~&@%"  # owner, admin, op, halfop
-CONNECT = re.compile(
-    r"Client connecting: (\S+) \((\S+)@(\S+)\) \[([0-9A-Fa-f.:]+)\]")
 SCANS_AT_ONCE = 10
 CENSUS_SECONDS = 10  # how often the channel list is read
 WARM_UP = 120  # after connecting everyone is still coming back
@@ -31,6 +29,7 @@ class OperGuard(callbacks.Plugin):
         super().__init__(irc)
         self._now = time.time
         self._whois = {}  # (network, nick) -> {"data": {...}, "waiting": [fn]}
+        self._switched = {}  # (network, channel) -> SpamGuard settings I switched on
         self._home = {}  # network -> channels it already had when it connected
         self._recent = {}  # (network, ip) -> time of the last automatic ban
         self._history = history.History(
@@ -53,6 +52,9 @@ class OperGuard(callbacks.Plugin):
         self._connected = {}  # network -> time of the end of MOTD
         self._attacked = {}  # (network, channel) -> time of the last incident
         self._stay_out = {}  # (network, channel) -> until
+        self._evaded = {}  # (network, ip) -> when the opers last heard of it
+        self._filtered = {}  # spamfilter text -> when I last added it
+        self._connects_swept = 0
         schedule.addPeriodicEvent(self._census_all, CENSUS_SECONDS,
                                   "OperGuard.census", now=False)
 
@@ -567,6 +569,66 @@ class OperGuard(callbacks.Plugin):
 
     operlift = wrap(operlift, ["positiveInt"])
 
+    def operaudit(self, irc, msg, args, lines):
+        """[<lines>]
+
+        What other operators did, from the server's notices (needs the audit
+        setting). 10 lines, at most 30. IRC operators only.
+        """
+        def action(reply):
+            rows = self._swept().audit(irc.network, min(lines or 10, 30))
+            if not rows:
+                reply("nothing logged.", private=True)
+            for row in rows:
+                reply("%s %s: %s" % (self._when(row["time"]), row["kind"], row["text"]),
+                      private=True)
+
+        self._as_oper(irc, msg, action)
+
+    operaudit = wrap(operaudit, [optional("positiveInt")])
+
+    def operwho(self, irc, msg, args, what):
+        """<nick|ip>
+
+        Other nicks, idents and services accounts seen from the same IP or
+        its /24 (IPv6: /64), and the bans on those IPs. IRC operators only.
+        """
+        def action(reply):
+            history = self._swept()
+            try:
+                ip = str(ipaddress.ip_address(what))
+            except ValueError:
+                mine = history.connects_of(irc.network, what)
+                if not mine:
+                    reply("never seen %s connect." % what, private=True)
+                    return
+                ip = mine[0]["ip"]
+            rows = history.connects_near(irc.network, ip, evasion.subnet(ip))
+            if not rows:
+                reply("never seen %s connect." % what, private=True)
+                return
+            seen = []
+            for row in rows:
+                who = (row["nick"].lower(), row["user"], row["ip"], row["account"])
+                if who not in seen:
+                    seen.append(who)
+            for nick, user, where, account in seen[:8]:
+                reply("%s!%s %s%s" % (nick, user, where,
+                                      " account " + account if account else ""),
+                      private=True)
+            if len(seen) > 8:
+                reply("%d more." % (len(seen) - 8), private=True)
+            for where in sorted({s[2] for s in seen})[:8]:
+                for entry in history.bans_of_ip(irc.network, where):
+                    reply("ban #%d %s *@%s%s" % (
+                        entry["id"], entry["type"], where,
+                        " (ended)" if entry["lifted_at"] is not None else ""),
+                          private=True)
+
+        self._as_oper(irc, msg, action)
+
+    operwho = wrap(operwho, ["somethingWithoutSpaces"])
+
     # --- bot accounts ---
 
     def _bot_account(self, irc, account):
@@ -755,10 +817,19 @@ class OperGuard(callbacks.Plugin):
             return
         plain("flood")
         plain("slowFlood")
+        permit, seen = self._count(irc, channel, "groupFlood", "", nick.lower())
+        if permit >= 0 and len(set(seen)) > permit:
+            self._detected(irc, channel, "groupFlood", "", sorted(set(seen)))
         if any(p and p.lower() in text for p in setting("lethalPatterns")):
             plain("lethal")
         if detect.is_caps(raw, setting("capsPercent"), setting("capsMinLength")):
             plain("caps")
+        if (setting("repeatCharsPermit") >= 0
+                and detect.longest_run(raw) >= setting("repeatCharsRun")):
+            plain("repeatChars")
+        if (setting("mojibakePermit") >= 0
+                and detect.mojibake_score(raw) >= setting("mojibakeScore")):
+            plain("mojibake")
         state = irc.state.channels.get(channel)
         others = [u for u in state.users if not ircutils.strEqual(u, nick)] if state else []
         if detect.mentions(raw, others) >= setting("highlightNicks"):
@@ -790,6 +861,53 @@ class OperGuard(callbacks.Plugin):
             if len(channels) > permit:
                 self._windows.reset(key)
                 self._detected(irc, channel, "spread", host, [nick])
+        self._campaign(irc, channel, nick, host, text, percent)
+
+    def _campaign(self, irc, channel, nick, host, text, percent):
+        """A similar line from many hosts in many watched channels."""
+        permit = self.registryValue("campaignPermit")
+        if permit < 0:
+            return
+        key = ("campaign", irc.network)
+        seen = self._windows.add(
+            key, (host, ircutils.toLower(channel), nick, text), self._now(),
+            self.registryValue("campaignSeconds"))
+        group = [s for s in seen if detect.similar(text, s[3], percent)]
+        hosts = {s[0] for s in group}
+        channels = {s[1] for s in group}
+        if (len(hosts) <= permit
+                or len(channels) < self.registryValue("campaignChannels")):
+            return
+        self._windows.reset(key)
+        last = {s[0]: s for s in group}
+        for _, where, who, _ in last.values():
+            self._punish(irc, who, where, "campaign", detector=True)
+        self._campaign_filter(irc, text, len(hosts), len(channels))
+
+    def _campaign_filter(self, irc, text, hosts, channels):
+        action = self.registryValue("spamfilterAction")
+        if action == "off":
+            return
+        args = evasion.spamfilter_args(
+            text, self.registryValue("spamfilterMinLength"))
+        about = "campaign from %d hosts in %d channels" % (hosts, channels)
+        if args is None:
+            self._report(irc, about + ": its text is too short, too long or holds "
+                         "a wildcard, so no spamfilter")
+            return
+        line = "SPAMFILTER " + " ".join(args)
+        if action == "suggest":
+            self._report(irc, "%s. To block the text: /%s" % (about, line))
+            return
+        told = self._filtered.get(args[-1])
+        if told is not None and self._now() - told < 3600:
+            return
+        self._filtered[args[-1]] = self._now()
+        self._send(irc, "SPAMFILTER", *args)
+        self._history.add_audit(irc.network, "spamfilter", "I added: " + line,
+                                self._now())
+        self._report(irc, "%s. I added a spamfilter: /%s . Remove it with /%s" % (
+            about, line, line.replace("add", "del", 1)))
 
     def doPrivmsg(self, irc, msg):
         ctcp = msg.args[1].startswith("\x01") and not ircmsgs.isAction(msg)
@@ -797,6 +915,7 @@ class OperGuard(callbacks.Plugin):
 
     def doNotice(self, irc, msg):
         self._connect_notice(irc, msg)
+        self._audit_notice(irc, msg)
         self._line(irc, msg, "notice")
 
     def _joined(self, irc, msg, channel):
@@ -815,6 +934,10 @@ class OperGuard(callbacks.Plugin):
         permit, seen = self._count(irc, channel, "cycle", host, 1)
         if permit >= 0 and len(seen) > permit:
             self._detected(irc, channel, "cycle", host, [nick])
+
+        permit, seen = self._count(irc, channel, "raid", "", nick.lower())
+        if permit >= 0 and len(set(seen)) > permit:
+            self._detected(irc, channel, "raid", "", sorted(set(seen)))
 
         percent = self.registryValue("joinSimilarity", channel, irc.network)
         for detector, value, same in (
@@ -911,11 +1034,11 @@ class OperGuard(callbacks.Plugin):
         if not self._active(irc):
             return
         if ircutils.strEqual(msg.nick, irc.nick):
-            if (self.registryValue("proxyCheck")
-                    and ircutils.strEqual(channel, self.registryValue("operChannel"))):
-                # ask the server for its connect notices
+            mask = self._snomask()
+            if mask and ircutils.strEqual(channel, self.registryValue("operChannel")):
+                # ask the server for the notices the features on need
                 irc.queueMsg(ircmsgs.IrcMsg(command="MODE",
-                                            args=(irc.nick, "+s", "+c")))
+                                            args=(irc.nick, "+s", mask)))
             for members in (self._present, self._clones):  # stale after a rejoin
                 for key in list(members):
                     if key[:2] == (irc.network, ircutils.toLower(channel)):
@@ -935,23 +1058,134 @@ class OperGuard(callbacks.Plugin):
         elif self._watched(irc, channel):
             self._joined(irc, msg, channel)
 
-    # --- open proxy check: report only, never bans ---
+    # --- what the server's connect notices feed ---
+
+    def _wants_connects(self):
+        return bool(self.registryValue("proxyCheck")
+                    or self.registryValue("evasionAction") != "off"
+                    or self.registryValue("subnetPermit") >= 0)
+
+    def _snomask(self):
+        """The server notices the features that are on need, or ""."""
+        letters = ("c" if self._wants_connects() else "") + (
+            "bkOsS" if self.registryValue("audit") else "")
+        return "+" + letters if letters else ""
 
     def _connect_notice(self, irc, msg):
         # only the server itself: a user's prefix is nick!user@host
-        if "!" in msg.prefix or not (self._active(irc)
-                                     and self.registryValue("proxyCheck")):
+        if "!" in msg.prefix or not (self._active(irc) and self._wants_connects()):
             return
-        found = CONNECT.search(ircutils.stripFormatting(msg.args[1]))
-        if not found:
+        info = evasion.parse_connect(ircutils.stripFormatting(msg.args[1]))
+        if not info:
             return
-        nick, ip = found.group(1), found.group(4)
         try:
-            address = ipaddress.ip_address(ip)
+            address = ipaddress.ip_address(info["ip"])
         except ValueError:
             return
         exempt = any(address in ipaddress.ip_network(net, strict=False)
                      for net in self.registryValue("exempt"))
+        now, subnet = self._now(), evasion.subnet(info["ip"])
+        self._history.add_connect(irc.network, info, subnet, now)
+        if now - self._connects_swept > 600:
+            self._connects_swept = now
+            self._history.sweep_connects(now, self.registryValue("connectKeepDays"))
+        counted = address.is_global and not exempt
+        if counted and self.registryValue("evasionAction") != "off":
+            self._evasion(irc, info, subnet)
+        if (counted and not info["account"]
+                and self.registryValue("subnetPermit") >= 0):
+            self._subnet_flood(irc, info, subnet)
+        if self.registryValue("proxyCheck"):
+            self._proxy_start(irc, info, address, exempt)
+
+    def _evasion(self, irc, info, subnet):
+        """A banned user's subnet, and the same ident or a like nick."""
+        since = self._now() - self.registryValue("evasionDays") * 86400
+        percent = self.registryValue("evasionSimilarity")
+        for entry in self._history.recent_bans(irc.network, since):
+            ip = entry["mask"][2:]
+            if ip == info["ip"] or evasion.subnet(ip) != subnet:
+                continue
+            old = self._history.last_connect(irc.network, ip, entry["time"])
+            why = evasion.evasion_match(
+                info["nick"], info["user"], entry["nick"],
+                old["user"] if old else "", detect.similar, percent)
+            if not why:
+                continue
+            key = (irc.network, info["ip"])
+            if self._now() - self._evaded.get(key, 0) < 600:
+                return
+            self._evaded[key] = self._now()
+            self._report(irc, "ban evasion: %s!%s@%s (%s) is in the subnet of ban "
+                         "#%d (%s, %s): %s" % (info["nick"], info["user"], info["host"],
+                                              info["ip"], entry["id"], entry["nick"],
+                                              ip, why))
+            if self.registryValue("evasionAction") == "ban":
+                self._evasion_ban(irc, info["nick"], entry["id"])
+            return
+
+    def _evasion_ban(self, irc, nick, entry_id):
+        def found(target):
+            refusal = self._refusal(irc, target)
+            if refusal:
+                self._report(irc, "not banning %s for ban evasion: %s" % (nick, refusal))
+                return
+            ip = target["ip"]
+            if self._now() - self._recent.get((irc.network, ip), 0) < 60:
+                return
+            self._recent[(irc.network, ip)] = self._now()
+            duration = self.registryValue("autoBanDuration")
+            self._set_ban(irc, "GZLINE", target["nick"], ip, duration,
+                          "ban evasion of #%d" % entry_id, "", "evasion")
+            self._report(irc, "GZLINE *@%s for %s: %s!%s@%s, ban evasion of #%d" % (
+                ip, duration, target["nick"], target["user"], target["host"], entry_id))
+
+        self._lookup(irc, nick, found)
+
+    def _subnet_flood(self, irc, info, subnet):
+        """More than subnetPermit different IPs of one subnet within a window."""
+        key = ("subnet", irc.network, subnet)
+        seen = self._windows.add(key, info["ip"], self._now(),
+                                 self.registryValue("subnetSeconds"))
+        ips = set(seen)
+        if len(ips) <= self.registryValue("subnetPermit"):
+            return
+        self._windows.reset(key)
+        text = "subnet flood: %d IPs of %s connected within %d s" % (
+            len(ips), subnet, self.registryValue("subnetSeconds"))
+        if self.registryValue("subnetAction") != "ban":
+            self._report(irc, text)
+        elif evasion.overlaps(subnet, self.registryValue("exempt")):
+            self._report(irc, text + "; not banned, it holds an exempt address")
+        else:
+            duration = self.registryValue("subnetBanDuration")
+            self._set_ban(irc, "GZLINE", "", subnet, duration,
+                          "connect flood from %s" % subnet, "", "subnet")
+            self._report(irc, "GZLINE *@%s for %s: %s" % (subnet, duration, text))
+
+    # --- what other operators do ---
+
+    def _audit_notice(self, irc, msg):
+        if "!" in msg.prefix or not (self._active(irc) and self.registryValue("audit")):
+            return
+        text = evasion.message(ircutils.stripFormatting(msg.args[1]))
+        kind = evasion.notice_kind(text)
+        if not kind:
+            return
+        self._history.add_audit(irc.network, kind, text, self._now())
+        self._swept()
+        if ircutils.strEqual(evasion.actor(text), irc.nick):
+            return  # kept, but I need not hear about my own work
+        line = "oper audit: " + text
+        known = self.registryValue("auditOpers")
+        if kind == "oper" and known and evasion.oper_block(text) not in known:
+            line = "unknown operator! " + line
+        self._report(irc, line)
+
+    # --- open proxy check: report only, never bans ---
+
+    def _proxy_start(self, irc, info, address, exempt):
+        nick, ip = info["nick"], info["ip"]
         if exempt or not address.is_global:
             log.info("OperGuard: no proxy check of %s (%s): local or exempt", nick, ip)
             return
@@ -1099,16 +1333,56 @@ class OperGuard(callbacks.Plugin):
         if "Channel" in conf.supybot.plugins._children:
             conf.supybot.plugins.Channel.alwaysRejoin.getSpecific(
                 irc.network, channel).setValue(False)
+        self._raid_watch(irc, channel, True)
         irc.queueMsg(ircmsgs.join(channel))
         self._log(irc, channel, "joining uninvited: %d new users" % gained)
         self._report(irc, "%d new users in %s within %d s: joining" % (
             gained, channel, self.registryValue("attackSeconds")))
+
+    def _raid_watch(self, irc, channel, on):
+        """The raid and group-flood detectors in a channel I joined by myself:
+        my own, and SpamGuard's when it is loaded. Only what I switched on is
+        switched off again."""
+        key = (irc.network, ircutils.toLower(channel))
+        if on:
+            if not self.registryValue("raidOnJoin"):
+                return
+            for name, value, off in (
+                    ("watch", True, False),
+                    ("raidPermit", self.registryValue("raidOnPermit"), -1),
+                    ("groupFloodPermit",
+                     self.registryValue("groupFloodOnPermit"), -1)):
+                if self.registryValue(name, channel, irc.network) == off:
+                    self.setRegistryValue(name, value, channel, irc.network)
+                    self._switched.setdefault(key, set()).add(
+                        ("own", name, off))
+            for name in ("enabled", "raidEnabled"):
+                setting = self._raid_setting(irc, channel, name)
+                if setting is not None and not setting():
+                    setting.setValue(True)
+                    self._switched.setdefault(key, set()).add(
+                        ("spamguard", name, False))
+            return
+        for owner, name, off in self._switched.pop(key, ()):
+            if owner == "own":
+                self.setRegistryValue(name, off, channel, irc.network)
+                continue
+            setting = self._raid_setting(irc, channel, name)
+            if setting is not None:
+                setting.setValue(off)
+
+    def _raid_setting(self, irc, channel, name):
+        if "SpamGuard" not in conf.supybot.plugins._children:
+            return None  # not loaded: nothing to switch
+        return getattr(conf.supybot.plugins.SpamGuard, name).getSpecific(
+            irc.network, channel)
 
     def _leave_quiet(self, irc):
         after = self.registryValue("attackLeaveAfter")
         for key, last in list(self._attacked.items()):
             if key[0] == irc.network and self._now() - last >= after:
                 del self._attacked[key]
+                self._raid_watch(irc, key[1], False)
                 irc.queueMsg(ircmsgs.part(key[1], "it is quiet again"))
                 self._log(irc, key[1], "left: quiet again")
                 self._report(irc, "left %s: quiet again" % key[1])
@@ -1161,6 +1435,7 @@ class OperGuard(callbacks.Plugin):
                 irc.network, channel).setValue(False)
         group = conf.supybot.networks.get(irc.network)
         group.channels().add(channel)
+        self._raid_watch(irc, channel, True)
         irc.queueMsg(group.channels.join(channel))
         self._log(irc, channel, "joined, invited by %s" % by)
         self._report(irc, "joined %s, invited by %s" % (channel, by))
@@ -1179,7 +1454,10 @@ class OperGuard(callbacks.Plugin):
             # they do not want me here: never come back uninvited
             self._log(irc, channel, "I was kicked by %s (%s)" % (
                 msg.prefix, msg.args[2] if len(msg.args) > 2 else ""))
-            self._attacked.pop(key, None)
+            mine = (self._attacked.pop(key, None) is not None
+                    or self.registryValue("invited", channel, irc.network))
+            if mine:  # a channel I joined myself, not one I was set in
+                self._raid_watch(irc, channel, False)
             self.setRegistryValue("unwanted", True, channel, irc.network)
         if (ircutils.strEqual(victim, irc.nick)
                 and (self.registryValue("invited", channel, irc.network)
