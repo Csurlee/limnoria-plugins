@@ -180,8 +180,10 @@ class OperGuard(callbacks.Plugin):
             self._say(irc, channel, text)
 
     def _send(self, irc, command, *args):
+        """A decision of mine goes out at once: queueMsg would put it behind
+        the lookups waiting in the one-message-per-second queue."""
         log.info("OperGuard: %s %s", command, " ".join(args))
-        irc.queueMsg(ircmsgs.IrcMsg(command=command, args=args))
+        irc.sendMsg(ircmsgs.IrcMsg(command=command, args=args))
 
     def _swept(self):
         self._history.sweep(self._now(), self.registryValue("historyKeepDays"))

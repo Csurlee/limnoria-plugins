@@ -1241,6 +1241,21 @@ class StandaloneTestCase(Harness, ChannelPluginTestCase):
         self._fires([lambda n=n: self._say("hello", prefix=f"{n}!u@{n}.example")
                      for n in ("ann", "bob", "cat")], who=("ann", "bob", "cat"))
 
+    def test_the_ban_does_not_wait_behind_the_lookups(self):
+        self._set(groupFloodPermit=2)
+        for nick in ("ann", "bob"):
+            self._say("hello", prefix=f"{nick}!u@{nick}.example")
+        self.irc.feedMsg(ircmsgs.privmsg(self.channel, "hello", prefix="cat!u@cat.example"))
+        waiting = lambda: [m for q in (self.irc.queue.highpriority, self.irc.queue.normal,
+                                       self.irc.queue.lowpriority) for m in q]
+        self.assertEqual(len([m for m in waiting() if m.command == "WHOIS"]), 3)
+        self._numeric("311", "cat", "u", "bad.example", "*", "real")
+        self._numeric("378", "cat", "is connecting from *@bad.example 192.0.2.70")
+        self._numeric("318", "cat", "End of /WHOIS list.")
+        self.assertEqual([m.args[0] for m in self.irc.fastqueue if m.command == "GZLINE"],
+                         ["*@192.0.2.70"])
+        self.assertEqual([m for m in waiting() if m.command == "GZLINE"], [])
+
     def test_group_flood_counts_different_nicks_only(self):
         self._set(groupFloodPermit=2)
         for _ in range(6):
